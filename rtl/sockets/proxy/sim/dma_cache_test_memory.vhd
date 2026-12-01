@@ -49,6 +49,15 @@ begin
     q: entity work.fifo0 generic map (8, COH_NOC_FLIT_SIZE)
       port map (clk, rst, pull(i), push(i), incoming(i), vacant(i), blocked(i), outgoing(i));
   end generate;
+  check_forward: process(clk)
+  begin
+    if rising_edge(clk) and rst = '1' and push(1) = '1' then
+      if get_preamble(COH_NOC_FLIT_SIZE, coh_noc_flit_pad & incoming(1)) = PREAMBLE_HEADER then
+        assert get_destination_x(COH_NOC_FLIT_SIZE, coh_noc_flit_pad & incoming(1)) = one_xy
+          report "LLC sent a forward to the wrong private cache" severity failure;
+      end if;
+    end if;
+  end process;
   dma_requests: entity work.fifo0 generic map (8, DMA_NOC_FLIT_SIZE)
     port map (clk, rst, tx_pop, llc_send, llc_tx, tx_empty, llc_full, tx_out);
   dma_replies: entity work.fifo0 generic map (8, DMA_NOC_FLIT_SIZE)
@@ -60,7 +69,7 @@ begin
     l2: entity work.l2_acc_wrapper
       generic map (disjoint_dma => disjoint_dma, sets => CFG_ACC_L2_SETS, ways => CFG_ACC_L2_WAYS,
         mem_info => (others => tile_mem_info_none), cache_y => (others => zero_xy),
-        cache_x => (others => one_xy), cache_tile_id => (others => 1))
+        cache_x => (1 => one_xy, others => zero_xy), cache_tile_id => (others => 1))
       port map (clk => clk, rst => rst, local_x => one_xy, local_y => zero_xy, tile_id => 1,
         dma_read => rd_cmd, dma_write => wr_cmd, dma_length => length, dma_address => address,
         dma_ready => cmd_ready, dma_rcv_ready => l2_pop, dma_rcv_valid => l2_valid,
@@ -85,9 +94,9 @@ begin
   llc: entity work.llc_wrapper_axi
     generic map (sets => CFG_LLC_SETS, ways => CFG_LLC_WAYS, ahb_if_en => 0,
       nl2 => 1, nllc => 1, cacheline => CFG_CACHE_LINE_SIZE, little_end => 1, l2_cache_en => 1,
-      cache_tile_id => (others => 1), dma_tile_id => (others => 1), tile_cache_id => (others => 0),
-      tile_dma_id => (others => 0), eth_dma_id => -1, dma_y => (others => zero_xy),
-      dma_x => (others => one_xy), cache_y => (others => zero_xy), cache_x => (others => one_xy))
+      cache_tile_id => (others => 1), dma_tile_id => (others => 1), tile_cache_id => (1 => 1, others => 0),
+      tile_dma_id => (1 => 193, others => 0), eth_dma_id => 0, dma_y => (others => zero_xy),
+      dma_x => (193 => one_xy, others => zero_xy), cache_y => (others => zero_xy), cache_x => (1 => one_xy, others => zero_xy))
     port map (clk => clk, rst => rst, local_x => zero_xy, local_y => zero_xy,
       pconfig => pconfig_none, apbi => apb_slv_in_none, apbo => open,
       ar_id => open, ar_addr => open, ar_len => open, ar_size => open, ar_burst => open,

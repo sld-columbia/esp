@@ -22,10 +22,14 @@ vlog -quiet -sv "$ESP_ROOT/rtl/sockets/proxy/sim/dma_axi_test_memory.sv"
 if [[ ${2:-} == --coherent ]]; then
   vlog -quiet -sv "$ESP_ROOT/rtl/sockets/proxy/sim/dma_cache_backing.sv"
   vcom -quiet -93 "$ESP_ROOT/rtl/sockets/proxy/sim/dma_cache_test_memory.vhd"
+  vcom -quiet -93 "$ESP_ROOT/rtl/sockets/proxy/sim/dma_cache_subword_tb.vhd"
+  # Questa 2024.1 needs reduced optimization for the generated Spandex RTL.
+  vsim -c -quiet -t 1ps -voptargs=-O0 work.dma_cache_subword_tb work.glbl -do "run -all; quit -f" | tee dma_cache_subword.log
+  grep -q "DMA SUBWORD TB PASSED" dma_cache_subword.log
 fi
 run_case() {
   local sg="$1" mode="$2" proxy="$3" coh="${4:-0}" private="${5:-true}"
-  local -a tops=(work.esp_acc_dma_tb)
+  local -a tops=(work.esp_acc_dma_tb) sim_opts=()
   local log="dma_tb_sg${sg}_disjoint_${mode}_axi${proxy}.log"
   if [[ "$mode" == false && "$proxy" == -1 ]]; then
     log="dma_tb_transcript_sg${sg}.log"
@@ -33,8 +37,9 @@ run_case() {
   if [[ "$coh" != 0 ]]; then
     log="dma_tb_sg${sg}_disjoint_${mode}_coh${coh}_l2_${private}.log"
     tops+=(work.glbl)
+    sim_opts+=(-voptargs=-O0)
   fi
-  vsim -c -quiet -t 1ps -gSG="$sg" -gDISJOINT="$mode" -gAXI_OT="$proxy" -gCOH_MODE="$coh" -gPRIVATE_L2="$private" "${tops[@]}" -do "run -all; quit -f" | tee "$log"
+  vsim -c -quiet -t 1ps "${sim_opts[@]}" -gSG="$sg" -gDISJOINT="$mode" -gAXI_OT="$proxy" -gCOH_MODE="$coh" -gPRIVATE_L2="$private" "${tops[@]}" -do "run -all; quit -f" | tee "$log"
   grep -q "TB PASSED" "$log"
 }
 for sg in 1 0; do

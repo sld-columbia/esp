@@ -1237,8 +1237,8 @@ def write_cache_interface(f, cac, is_llc):
                 str(dma_word_offset_bits - 1) + " downto 0);\n")
         f.write("      llc_dma_req_in_data_line         : in std_logic_vector(" +
                 str(bits_per_line - 1) + " downto 0);\n")
-        f.write(
-            "      llc_dma_req_in_data_req_id       : in std_logic_vector(5 downto 0);\n")
+        f.write("      llc_dma_req_in_data_req_id       : in std_logic_vector(" +
+                str(max_n_llc_bits - 1) + " downto 0);\n")
         f.write("      llc_dma_req_in_data_word_mask    : in std_logic_vector(" +
                 str(words_per_line - 1) + "  downto 0);\n")
         f.write("      llc_rsp_in_valid             : in std_ulogic;\n")
@@ -1294,8 +1294,8 @@ def write_cache_interface(f, cac, is_llc):
                 str(bits_per_line - 1) + " downto 0);\n")
         f.write("      llc_dma_rsp_out_data_invack_cnt  : out std_logic_vector(" +
                 str(invack_cnt_bits - 1) + " downto 0);\n")
-        f.write(
-            "      llc_dma_rsp_out_data_req_id      : out std_logic_vector(5 downto 0);\n")
+        f.write("      llc_dma_rsp_out_data_req_id      : out std_logic_vector(" +
+                str(max_n_llc_bits - 1) + " downto 0);\n")
         f.write(
             "      llc_dma_rsp_out_data_dest_id     : out std_logic_vector(3 downto 0);\n")
         f.write("      llc_dma_rsp_out_data_word_offset : out std_logic_vector(" +
@@ -1386,7 +1386,7 @@ def write_cache_interface(f, cac, is_llc):
                 str(bits_per_line - 1) + " downto 0);\n")
         f.write("      l2_inval_valid            : out std_ulogic;\n")
         f.write("      l2_inval_data_addr        : out std_logic_vector(" +
-                str(phys_addr_bits - 1) + " downto 0);\n")
+                str(phys_addr_bits - offset_bits - 1) + " downto 0);\n")
         f.write("      l2_inval_data_hprot       : out std_logic_vector(1 downto 0);\n")
         f.write("      l2_bresp_valid            : out std_ulogic;\n")
         f.write("      l2_bresp_data             : out std_logic_vector(1 downto 0);\n")
@@ -1867,7 +1867,8 @@ def gen_tech_dep(
                     "  constant INVACK_CNT_WIDTH      : integer := " +
                     str(invack_cnt_bits) +
                     ";\n")
-            elif tline.find("-- <<caches-components>>") < 0:
+                continue
+            if tline.find("-- <<caches-components>>") < 0:
                 f.write(tline)
                 continue
             for cac in cache_list:

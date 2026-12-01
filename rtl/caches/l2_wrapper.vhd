@@ -680,6 +680,7 @@ begin  -- architecture rtl of l2_wrapper
   end generate l2_gen;
 
   l2_spandex_gen: if USE_SPANDEX = 1 generate
+    inval_data_addr(LINE_RANGE_LO - 1 downto 0) <= (others => '0');
     l2_cache_i : l2_spandex
     generic map (
       use_rtl => CFG_CACHE_RTL,
@@ -714,7 +715,7 @@ begin  -- architecture rtl of l2_wrapper
       l2_rd_rsp_data_line       => rd_rsp_data_line,
       l2_inval_ready            => inval_ready,
       l2_inval_valid            => inval_valid,
-      l2_inval_data_addr        => inval_data_addr,
+      l2_inval_data_addr        => inval_data_addr(ADDR_BITS - 1 downto LINE_RANGE_LO),
       l2_inval_data_hprot       => inval_data_hprot,
       l2_bresp_ready            => bresp_ready,
       l2_bresp_valid            => bresp_valid,

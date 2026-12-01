@@ -1262,7 +1262,12 @@ begin
         start_run("C3 private owner");
         wr_req("C3 private producer", 3200, 8);
         wait_all("C3 private producer", 3000);
-        if COH_MODE = ACC_COH_LLC then wait_done("C3 producer flush"); end if;
+        -- A Spandex store may still be in its local combining buffer. Its
+        -- release fence drains that buffer, allowing other agents to recall
+        -- ownership. MESI recall can probe a dirty private cache directly.
+        if COH_MODE = ACC_COH_LLC or USE_SPANDEX /= 0 then
+          wait_done("C3 private producer release");
+        end if;
         soft_reset("C3 switch to LLC DMA");
         if COH_MODE = ACC_COH_LLC then
           apb_write(COHERENCE_REG, std_logic_vector(to_unsigned(ACC_COH_LLC, 32)));
@@ -1285,6 +1290,26 @@ begin
         rd_req("C3 private readback", n, 8, 1);
         wait_all("C3 private readback", 3000);
         verdict("C3 private/LLC ownership handoff", e0);
+
+        -- A partial recall-mode store must invalidate the clean private copy
+        -- and preserve the neighboring word when the LLC merges the update.
+        e0 := errors;
+        soft_reset("C4 keep the private read copy");
+        apb_write(COHERENCE_REG, std_logic_vector(to_unsigned(ACC_COH_RECALL, 32)));
+        start_run("C4 recall writer");
+        check_memory <= true;
+        tick(1);
+        wr_req("C4 one word", 3201, 1);
+        wait_all("C4 one word", 3000);
+        wait_done("C4 recall writer");
+        soft_reset("C4 switch to private L2");
+        apb_write(COHERENCE_REG, std_logic_vector(to_unsigned(ACC_COH_FULL, 32)));
+        start_run("C4 private observer");
+        rd_req("C4 untouched neighbor", n, 1, 2);
+        rd_req("C4 updated word", n + 1, 1, 3, 0, true);
+        wait_all("C4 private readback", 3000);
+        check_memory <= false;
+        verdict("C4 partial write with a private reader", e0);
       end if;
     end if;
 
