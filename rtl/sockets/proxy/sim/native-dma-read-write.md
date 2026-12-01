@@ -1,0 +1,57 @@
+# Concurrent reads and writes in the ESP native DMA socket
+
+Start with one non-coherent read and one independent write per accelerator. The functional milestone is a write packet making progress while read data is outstanding, including a cycle in which the accelerator transfers both payloads. ESP already has separate FIFOs for outgoing DMA requests on NoC6 and incoming replies on NoC4. Read requests and write packets still share one outgoing FIFO. [Accelerator tile queues](https://github.com/sld-columbia/esp/blob/927ae88a5ab7f14b90c113ddefc277803adaaae5/rtl/sockets/queues/acc_tile_q.vhd#L318-L370)
+
+## Release and development baseline
+
+| Revision inspected on 2026-11-30 | Role |
+| --- | --- |
+| Local `heep-main` at `f3dba6e2a` | Diverges from public main at `009a3f5ba` (2025.1.0). There are 180 commits unique to the local side and 132 unique to main. The working tree also has local modifications. |
+| Upstream `main` at `927ae88a5` | Exactly tag `2026.2.0`. Use as the released reference for experiments. |
+| Upstream `dev` at `e742c5e24` | One commit beyond the release, fixing SLM device indexing in SoCGen. The local branch named `dev` has its own divergent history. |
+| Eugenio Muscinelli’s `multiot-socket` at `30e37ef7b` | One commit based directly on the release. Ported with author attribution to local `feature/native-dma-rw` at `5f99c82e7` on top of upstream dev. The port differs from Eugenio’s tree only by the upstream SLM fix. |
+
+Develop and review on the feature branch and target upstream `dev` when ready. PR #348 followed that path and shipped in the release. It provides the transaction-ID protocol and memory-tile AXI read contexts. Eugenio’s later native-socket commit uses those facilities. The base release also includes Bambu HLS via PR #343, which gives the subsequent Bambu–SODA integration a shared starting point. [Release PR #350](https://github.com/sld-columbia/esp/pull/350) · [AXI DMA PR #348](https://github.com/sld-columbia/esp/pull/348) · [Native socket commit](https://github.com/EugenioMuscinelli/esp/commit/30e37ef7b09dc091576a988b132ac314227beed1) · [Bambu PR #343](https://github.com/sld-columbia/esp/pull/343)
+
+## What the prototype establishes
+
+The native socket has grant-time request latches, a separate read-response state machine, a FIFO for read issue order and a 256-flit reorder buffer for one early fragment. With scatter-gather and `CONFIG_DMA_MAX_READS = 2`, two ordinary non-coherent read fragments can be outstanding and data returns to the accelerator in issue order. Existing configuration files select depth one. The direct-address path uses ID zero and serializes reads. The optional accelerator XML attribute `multiot` adds read tag and last-beat ports. An existing accelerator can use ordered data without those ports. [Socket](https://github.com/EugenioMuscinelli/esp/blob/30e37ef7b09dc091576a988b132ac314227beed1/rtl/sockets/proxy/esp_acc_dma.vhd#L319-L355) · [TLB](https://github.com/EugenioMuscinelli/esp/blob/30e37ef7b09dc091576a988b132ac314227beed1/rtl/sockets/proxy/esp_acc_tlb.vhd#L205-L223)
+
+I ran the supplied benches in clean Questa 2024.1_2 work libraries with VC707 configuration packages generated from the feature branch, 64-bit CPU and DMA widths, and 32-bit physical addresses.
+
+| Directed bench | Read depth 1 | Read depth 2 |
+| --- | --- | --- |
+| TLB fragment dispatch and size limits | Pass | Pass |
+| DMA with scatter-gather | Pass | Pass |
+| DMA with direct addressing | Pass | Pass |
+
+All six simulations reported zero errors. Questa emitted numeric conversion warnings at initialization. The DMA bench checks payloads, tags, fragment boundaries, reordered replies, reset, and randomized backpressure. Its memory model generates read data from the address and checks writes against a pattern. It cannot catch stale data from an earlier write to the same bytes. The T7 mixed-traffic case can also pass with fully serialized service. [Directed bench](https://github.com/EugenioMuscinelli/esp/blob/30e37ef7b09dc091576a988b132ac314227beed1/rtl/sockets/proxy/sim/esp_acc_dma_tb.vhd)
+
+Two additional socket-level simulations isolate the behavior that matters for this port. The measurements use the bench’s memory model.
+
+| Stimulus | Read depth 1 | Read depth 2 |
+| --- | --- | --- |
+| Scatter-gather, read 64 flits at index 0, request a 64-flit write at index 512 immediately after the read grant, memory-model response latency 80 cycles, no injected stalls | Read grant 1, final read beat 154, write grant 157. Zero cycles transferring both payloads. | Same cycle counts and zero overlap. |
+| One-beat tagged read, hold read-ready low until valid, then release it. Observe `last` on the offered beat and again on acceptance. | `last` was 1 at both observations. | `last` was 0 while stalled and 1 on acceptance. |
+
+The second observation exposes a ready/valid issue on the optional tagged interface. Both the pass-through and reorder-buffer drain paths qualify the last marker with ready. Drive the marker from the offered beat and use the handshake to advance state. The existing scoreboard samples the marker only on acceptance. [Read response paths](https://github.com/EugenioMuscinelli/esp/blob/30e37ef7b09dc091576a988b132ac314227beed1/rtl/sockets/proxy/esp_acc_dma.vhd#L1488-L1551)
+
+## Changes required for concurrency
+
+1. **Define admission and ordering.** Make simultaneous control requests legal and define the tie-break. Preserve order within each direction. For the first increment, opt in accelerators that can promise disjoint physical source and destination ranges for concurrent work. Keep dependent and in-place operations on ordered service. Transparent overlap for arbitrary accelerators would require enforcing hazards after translation, including aliases across scatter-gather entries. Document the ordering available to an accelerator with no tag ports.
+2. **Separate request state by direction.** The current arbiter checks `pending_dma_write` before a read and both `pending_dma_read` and `ot_read_count` before a write. The packet builder infers direction from `pending_dma_write`. The TLB has one fragment cursor and a shared outstanding count. Capture each accepted descriptor, size, address, remaining length and direction explicitly. A single translation RAM can serve both directions under fair arbitration. Hold each outbound packet’s owner through its tail, then arbitrate again. Bound service under sustained reads and long writes. [Admission logic](https://github.com/EugenioMuscinelli/esp/blob/30e37ef7b09dc091576a988b132ac314227beed1/rtl/sockets/proxy/esp_acc_dma.vhd#L1052-L1115) · [TLB state](https://github.com/EugenioMuscinelli/esp/blob/30e37ef7b09dc091576a988b132ac314227beed1/rtl/sockets/proxy/esp_acc_tlb.vhd#L400-L479)
+3. **Allow both tails to retire on one edge.** The write tail and read-response tail both assign `dma_tran_done`. The read path executes later in the same combinational process and can overwrite the completion ID. Use independent read-retired and write-tail-accepted events, or a lossless two-event queue. Account for simultaneous allocation and retirement, prohibit live read ID reuse and assert that every accepted descriptor retires exactly once. Distinguish write injection into NoC6 from write visibility at the memory target. [Write retirement](https://github.com/EugenioMuscinelli/esp/blob/30e37ef7b09dc091576a988b132ac314227beed1/rtl/sockets/proxy/esp_acc_dma.vhd#L1336-L1372) · [Read retirement](https://github.com/EugenioMuscinelli/esp/blob/30e37ef7b09dc091576a988b132ac314227beed1/rtl/sockets/proxy/esp_acc_dma.vhd#L1467-L1503)
+4. **Preserve mode and lifecycle behavior.** Make read/write overlap independently selectable from the read depth and the memory tile’s `CONFIG_DMA_MULTI_OT_EN`. Start with ordinary non-coherent DMA. Use the existing ordered path for boot-time page-table fetch, LLC/recall, full coherence and P2P. Drain accepted work before DONE/IRQ or software reset, preserve existing flush behavior, and define progress when an accelerator stalls its read sink while waiting for a write grant. Audit size/endian conversion, tag and last stability, TLB invalidation and the existing write-fragment clamp. Verify the default path with existing generated accelerator wrappers.
+5. **Exercise real memory ordering.** With multi-outstanding enabled, the AXI proxy can process writes while read contexts remain live. New DMA read addresses wait for earlier posted writes to receive AXI B responses. With the switch off, the classic read path blocks while it sends its reply. Preserve the posted-write ordering rule and test both settings. Also exercise the AHB/SLM path on a supported configuration. Independent banks or memory tiles are the natural first demonstration. [Memory-tile request admission](https://github.com/sld-columbia/esp/blob/927ae88a5ab7f14b90c113ddefc277803adaaae5/rtl/sockets/proxy/noc2aximst.sv#L338-L355) · [AXI read issue](https://github.com/sld-columbia/esp/blob/927ae88a5ab7f14b90c113ddefc277803adaaae5/rtl/sockets/proxy/noc2aximst.sv#L625-L668)
+
+## Functional acceptance
+
+- Extend the bench with independent request drivers and stateful backing memory. Require a write header to leave before the outstanding read returns, a read to make progress with a queued write at a legal packet boundary, and simultaneous accepted read and write payload beats. Force coincident tails and assert packet integrity, exact byte counts, per-direction ordering and stable data, tag and last under stalls.
+- Cover simultaneous request arrival, continuous traffic in either direction, independent backpressure, single-beat transfers, 255/256/257-flit limits, chunk crossings, reordered reads from two targets, ID wrap and mismatched read/write sizes. Include software reset and early accelerator DONE with each direction stalled, then run a second job with a distinct data pattern.
+- Exercise scatter-gather and direct addressing, depth one and two, tagged and ordinary wrappers, and representative supported NoC widths. Include an in-place dependency on the ordered path and check the returned bytes. Run a generated native accelerator through an actual memory-tile proxy in SoC RTL simulation, then synthesize the socket to check storage inference, utilization and timing.
+
+## Performance question after functional acceptance
+
+Use a double-buffered native accelerator with equal, long, independent input and output streams and little compute. Put the buffers on independently serviceable targets for the favorable case, then repeat on a shared target to expose contention. Compare released ESP, the port with read-only concurrency, and the duplex implementation, holding clock, NoC width, mapping, bytes, burst size and memory-proxy settings fixed across runs. Compare overlap on/off at the same read depth to isolate the new feature.
+
+For isolated transfer times R and W, the ideal transfer-only speedup from overlap is (R + W) / max(R, W), approaching 2× for balanced streams. Packet overhead, shared bandwidth and fill/drain time reduce that opportunity. Record useful bytes per cycle in each direction, cycles with both payload handshakes, end-to-end cycles for verified output, and the measurements and configuration needed to reproduce them. For comparable serial and duplex runs, (T_serial − T_duplex) / min(R, W) estimates the fraction of the ideal overlap opportunity recovered. Keep Bambu–SODA integration as the next consumer once the native socket meets the functional criteria.
