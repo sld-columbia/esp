@@ -42,6 +42,18 @@ For the Stratus Spandex implementation, initialize the cache submodules and the 
 
 The companion Spandex revision uses 32-bit units for DMA lengths, offsets and counts. Directory ownership masks remain in processor words. During DMA recall the LLC reads owner IDs from the resident line, retains its data while waiting for sharer acknowledgments, and admits a new DMA line when directory transactions have drained. The ESP port declarations match the synthesized cache interfaces. Regenerate the LLC RTL from the companion revision when switching from older generated hardware.
 
+### Verification totals
+
+All 134 Questa runs passed on ESP `8cd731442` with `esp-caches@18c1088f4` and `spandex-caches@0eb176cc9`. Each configuration was compiled at read depths one and two.
+
+| Configuration | Native socket | Mixed-width DMA readback | TLB | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Cache-disabled ESP | 20 | — | 2 | 22 |
+| MESI RTL | 52 | 2 | 2 | 56 |
+| Stratus-generated Spandex | 52 | 2 | 2 | 56 |
+
+For the 64-read/64-write case, Spandex LLC and recall each transferred both payloads on three cycles with scatter-gather and one cycle with direct addressing. The full-coherence cold-cache run interleaved transfers and had zero same-cycle beats. At both depths and for both cache families, the directed test produced simultaneous payload handshakes in each coherent mode. A second test let a 96-beat write finish with a 128-beat read pending and its receiver stalled. CPU workloads, optional Spandex request policies, whole-SoC simulation and FPGA measurements remain separate from this matrix.
+
 ## Incremental hardware cost
 
 Run `vivado -mode batch -source <path-to-this-directory>/synth_dma_area.tcl -tclargs <vc707-build-directory> <output-directory>` with the generated SoCGen and SocketGen packages. The fixture exposes the native socket I/O, uses two fixed memory-tile destinations, 16 TLB entries, scatter-gather and a 10 ns clock. The comparison uses VC707 part `xc7vx485tffg1761-2`, a 64-bit DMA NoC and read depth one.
