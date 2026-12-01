@@ -187,6 +187,16 @@ Every row used zero DSPs. The write queue adds 61–62 flip-flops, with no addit
 
 The sibling kit `esp-native-dma-checkpoints/stage2b` contains both tagged source trees and all three pinned submodule bundles, plus the generated inputs, reports, comparison CSVs and scripts to replay the tests. The separate P2P change follows this checkpoint. Preserve each historical tag when creating and verifying its P2P variant.
 
+## Independent P2P producer
+
+A native P2P write can wait for its consumer while the accelerator issues an ordinary memory read. The producer keeps its descriptor, consumer lengths and multicast destinations in the socket. It consumes consumer requests from the existing P2P request FIFO and sends replies on the P2P response FIFO. It injects a response header when it can also accept the first accelerator data beat. An open response can stall under NoC backpressure while ordinary reads continue on their own queue. No memory-tile change is required.
+
+Native accelerator XML enables this producer by default. Use `independent_p2p_write="0"` to synthesize the previous producer on the same stage. The ordinary memory packet arbitration policy belongs to that stage. Memory writes and P2P writes still consume one untagged accelerator write stream in grant order. DONE and software reset drain an accepted producer descriptor. A peer that never supplies the promised credit can therefore delay job completion.
+
+The local tag family `native-dma/p2p-<stage>` pairs each of nine historical designs with its producer fix. The sibling kit `esp-native-dma-checkpoints/p2p` contains the exact parents, sources, generated inputs, build instructions and raw Questa/Vivado reports. Its progress trace delays a single consumer by 128 cycles while the Stage 2b socket with split issue, two read slots and two write slots reads eight uncached beats. Enabling the producer changes the read grant from cycle 141 to cycle 1, read completion from 160 to 20, and completion of both transfers from 160 to 141. These measurements cover one directed 64-bit workload.
+
+The four producer coherence modes were tested with a protocol-driven peer. A separate Stage 2b probe exposes an existing issue in the fully coherent receiving socket with a private L2. An accelerator-issued P2P read asserts the cache write command for both direct and scatter/gather addressing. This affects end-to-end transfers using that receiver and requires a separate consumer-side change.
+
 ## Recoverable implementations and comparison protocol
 
 Use one cumulative feature branch per implementation step. Cut each branch from the preceding accepted checkpoint. Give every accepted RTL revision an annotated tag. Keep tags at their original commits and pin dependent repositories through their ESP gitlinks. Use a separate commit for measurements so a report edit does not change the hardware reference. The stage 1 checkpoint includes its report, and its RTL matches `8cd731442`.
