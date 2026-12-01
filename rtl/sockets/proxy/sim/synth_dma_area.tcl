@@ -3,8 +3,8 @@
 
 # From a VC707 build with generated SoCGen/SocketGen packages:
 # vivado -mode batch -source <path>/synth_dma_area.tcl -tclargs . results
-if {$argc < 2 || $argc > 3 || ($argc == 3 && [lindex $argv 2] ne "split-issue")} {
-    error "Expected board directory, output directory and optional split-issue"
+if {$argc < 2 || $argc > 3 || ($argc == 3 && [lindex $argv 2] ni {"split-issue" "queued-reads"})} {
+    error "Expected board directory, output directory and optional split-issue or queued-reads"
 }
 set board [file normalize [lindex $argv 0]]
 set results [file normalize [lindex $argv 1]]
@@ -39,7 +39,12 @@ foreach mode {false true} {
     read_xdc $xdc
     set generics [list disjoint_dma=$mode]
     if {$argc == 3} {
-        set generics [list disjoint_dma=true split_dma_issue=$mode]
+        if {[lindex $argv 2] eq "queued-reads"} {
+            set depth [expr {$mode ? 2 : 1}]
+            set generics [list disjoint_dma=true split_dma_issue=true disjoint_read_depth=$depth]
+        } else {
+            set generics [list disjoint_dma=true split_dma_issue=$mode]
+        }
     }
     synth_design -top dma_area_top -part xc7vx485tffg1761-2 -mode out_of_context \
         -generic $generics

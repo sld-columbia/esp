@@ -60,6 +60,9 @@ entity esp_acc_dma_tb is
     SG : integer range 0 to 1 := 1;
     DISJOINT : boolean := false;
     SPLIT_ISSUE : boolean := false;
+    READ_DEPTH : integer range 1 to 2 := 1;
+    PACKET_LLC : boolean := false;
+    AXI_PIPE : boolean := false;
     COH_MODE : natural range ACC_COH_NONE to ACC_COH_FULL := ACC_COH_NONE;
     PRIVATE_L2 : boolean := true;
     -- -1 uses the directed packet model. 0/1 selects the real AXI proxy
@@ -165,6 +168,8 @@ architecture tb of esp_acc_dma_tb is
   -- Testbench control
   signal tb_flush  : std_ulogic := '0';
   signal m_latency : integer := 0;      -- cycles before a counted read is answered
+  signal measure_reads : boolean := false;
+  signal peak_reads, peak_descriptors, waiting_for_data : natural := 0;
   signal m_swap    : boolean := false;  -- answer counted reads pairwise swapped
   signal m_bp      : boolean := false;  -- random dma_snd_full
   signal a_bp      : boolean := false;  -- random bufdin_ready
@@ -219,18 +224,18 @@ architecture tb of esp_acc_dma_tb is
   signal dma_snd_full : std_ulogic := '0';
 
   component dma_axi_test_memory is
-    generic (multi_ot : integer);
+    generic (multi_ot, accept_two_reads : integer);
     port (
       clk, rst             : in std_logic;
       req_push, rsp_pop    : in std_logic;
       req_data             : in dma_noc_flit_type;
       req_full, rsp_empty  : out std_logic;
       rsp_data             : out dma_noc_flit_type;
-      write_beat           : out std_logic
+      write_beat, two_reads : out std_logic
     );
   end component;
   component dma_cache_test_memory is
-    generic (private_l2, disjoint_dma : boolean);
+    generic (private_l2, disjoint_dma : boolean; read_depth : integer range 1 to 2 := 1);
     port (clk, rst, rd_cmd, wr_cmd : in std_ulogic;
       length, address : in addr_t; cmd_ready : out std_ulogic;
       l2_send, l2_pop, llc_send, llc_pop : in std_ulogic;
@@ -250,6 +255,7 @@ architecture tb of esp_acc_dma_tb is
   signal plain_pop, plain_send : std_ulogic;
   signal socket_rx : dma_noc_flit_type;
   signal socket_empty, socket_full, llc_empty, llc_full : std_ulogic;
+  signal axi_two, axi_two_seen : std_logic;
   signal axi_write_beat, axi_full, model_full : std_logic;
 
   -- The accelerator model is idle between a software reset and the next start
@@ -267,8 +273,9 @@ begin
     generic map (
       disjoint_dma   => DISJOINT,
       split_dma_issue => SPLIT_ISSUE,
+      disjoint_read_depth => READ_DEPTH,
       tech           => virtex7,
-      mem_num        => 1 + boolean'pos(AXI_OT < 0),
+      mem_num        => 1 + boolean'pos(AXI_OT < 0 and (COH_MODE = ACC_COH_NONE or PACKET_LLC)),
       mem_info       => TB_MEM_INFO,
       io_y           => std_logic_vector(to_unsigned(1, YX_WIDTH)),
       io_x           => std_logic_vector(to_unsigned(0, YX_WIDTH)),
@@ -350,12 +357,17 @@ begin
   socket_full <= l2_full when use_l2 else dma_snd_full;
   llc_empty <= coherent_empty when COH_MODE /= ACC_COH_NONE else '1';
   llc_full <= coherent_full when COH_MODE /= ACC_COH_NONE else '0';
-  dma_rcv_rdreq <= plain_pop;
-  dma_snd_wrreq <= plain_send;
-  dma_snd_data_in <= plain_tx;
+  dma_rcv_rdreq <= llc_pop when PACKET_LLC else plain_pop;
+  dma_snd_wrreq <= llc_send when PACKET_LLC else plain_send;
+  dma_snd_data_in <= llc_tx when PACKET_LLC else plain_tx;
 
-  coherent_memory: if COH_MODE /= ACC_COH_NONE generate
-    mem: dma_cache_test_memory generic map (PRIVATE_L2, DISJOINT)
+  packet_memory: if PACKET_LLC generate
+    coherent_empty <= dma_rcv_empty;
+    coherent_full <= model_full;
+    cache_rx <= dma_rcv_data_out;
+  end generate;
+  coherent_memory: if COH_MODE /= ACC_COH_NONE and not PACKET_LLC generate
+    mem: dma_cache_test_memory generic map (PRIVATE_L2, DISJOINT, READ_DEPTH)
       port map (clk, rst, cache_read, cache_write, cache_length, cache_address, cache_ready,
         plain_send, plain_pop, llc_send, llc_pop, plain_tx, llc_tx,
         l2_full, l2_empty, coherent_full, coherent_empty, l2_rx, cache_rx, cache_flush, flushed);
@@ -379,24 +391,27 @@ begin
   axi_memory: if AXI_OT >= 0 generate
 
     mem: dma_axi_test_memory
-      generic map (multi_ot => AXI_OT)
+      generic map (multi_ot => AXI_OT, accept_two_reads => boolean'pos(AXI_PIPE))
       port map (clk => clk, rst => rst, req_push => dma_snd_wrreq, rsp_pop => dma_rcv_rdreq,
                 req_data => dma_snd_data_in, req_full => axi_full, rsp_empty => dma_rcv_empty,
-                rsp_data => dma_rcv_data_out, write_beat => axi_write_beat);
+                rsp_data => dma_rcv_data_out, write_beat => axi_write_beat, two_reads => axi_two);
     count_writes: process(clk)
     begin
-      if rising_edge(clk) and axi_write_beat = '1' then
-        w_flits_rx := w_flits_rx + 1;
+      if rising_edge(clk) then
+        if axi_write_beat = '1' then w_flits_rx := w_flits_rx + 1; end if;
+        if not measure_reads then axi_two_seen <= '0';
+        elsif axi_two = '1' then axi_two_seen <= '1'; end if;
       end if;
     end process;
   end generate;
 
-  directed_memory: if AXI_OT < 0 and COH_MODE = ACC_COH_NONE generate
+  directed_memory: if AXI_OT < 0 and (COH_MODE = ACC_COH_NONE or PACKET_LLC) generate
   mem_model : process (clk)
     constant PMAX : integer := 256;
     type pk_t is (k_read, k_pt, k_p2p);
     type pend_t is record
       kind   : pk_t;
+      x, y   : local_yx;
       id     : dma_tran_id_type;
       addr   : unsigned(31 downto 0);
       len    : integer;
@@ -419,6 +434,7 @@ begin
     variable rx      : rx_t := rx_hdr;
     variable cur_msg : noc_msg_type;
     variable cur_id  : dma_tran_id_type;
+    variable target_x, target_y : local_yx;
     variable cur_addr : unsigned(31 downto 0);
     variable cur_len : integer;
     variable cur_cnt : integer;
@@ -455,6 +471,8 @@ begin
               end if;
               cur_msg := get_msg_type(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & fl);
               cur_id := get_dma_tran_id(fl);
+              target_x := get_destination_x(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & fl);
+              target_y := get_destination_y(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & fl);
               cur_addr := (others => '0');
               if cur_msg = REQ_P2P then
                 rx := rx_len;
@@ -474,6 +492,8 @@ begin
                   err("memory model: read request length flit is not the tail");
                 end if;
                 pq(p_tail).id := cur_id;
+                pq(p_tail).x := target_x;
+                pq(p_tail).y := target_y;
                 pq(p_tail).addr := cur_addr;
                 pq(p_tail).len := cur_len;
                 pq(p_tail).t := cyc;
@@ -481,9 +501,9 @@ begin
                 pq(p_tail).served := false;
                 if cur_msg = REQ_P2P then
                   pq(p_tail).kind := k_p2p;
-                elsif cur_msg = DMA_TO_DEV and cur_addr = PT_ADDR then
+                elsif (cur_msg = DMA_TO_DEV or cur_msg = REQ_DMA_READ) and cur_addr = PT_ADDR then
                   pq(p_tail).kind := k_pt;
-                elsif cur_msg = DMA_TO_DEV then
+                elsif cur_msg = DMA_TO_DEV or cur_msg = REQ_DMA_READ then
                   pq(p_tail).kind := k_read;
                 else
                   pq(p_tail).kind := k_read;
@@ -568,7 +588,12 @@ begin
             pq(i).served := true;
             fl := (others => '0');
             fl(DMA_NOC_FLIT_SIZE - 1 downto DMA_NOC_FLIT_SIZE - PREAMBLE_WIDTH) := PREAMBLE_HEADER;
-            fl := set_dma_tran_id(fl, pq(i).id);
+            if PACKET_LLC then
+              fl := create_header(DMA_NOC_FLIT_SIZE, pq(i).y, pq(i).x,
+                                  TB_MEM_INFO(0).y, TB_MEM_INFO(1).x, RSP_DATA_DMA, x"00");
+            else
+              fl := set_dma_tran_id(fl, pq(i).id);
+            end if;
             ff(f_wr) := fl;
             f_wr := f_wr + 1;
             for k in 0 to pq(i).len - 1 loop
@@ -656,6 +681,60 @@ begin
   end process channels;
 
   -- Scoreboard on the accelerator read channel
+  -- Count issued fragments until the return tail crosses the socket boundary,
+  -- independently of descriptor grants and IP delivery. The private endpoint
+  -- is the L2 bridge command handshake; the DMA planes use a request tail.
+  occupancy: process(clk)
+    variable reads, descriptors : integer := 0;
+    variable read_packet : boolean := false;
+    variable send, receive : std_ulogic;
+    variable tx, rx : dma_noc_flit_type;
+    variable msg : noc_msg_type;
+  begin
+    if rising_edge(clk) then
+      if not measure_reads then
+        reads := 0;
+        descriptors := 0;
+        read_packet := false;
+        waiting_for_data <= 0;
+        peak_reads <= 0;
+        peak_descriptors <= 0;
+      else
+        if COH_MODE /= ACC_COH_NONE and not VIA_L2 then
+          send := llc_send; tx := llc_tx; receive := llc_pop; rx := cache_rx;
+        else
+          send := plain_send; tx := plain_tx; receive := plain_pop; rx := socket_rx;
+        end if;
+        if VIA_L2 then
+          if (cache_read and cache_ready) = '1' then reads := reads + 1; end if;
+        elsif send = '1' then
+          case get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & tx) is
+            when PREAMBLE_HEADER =>
+              msg := get_msg_type(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & tx);
+              read_packet := msg = DMA_TO_DEV or msg = REQ_DMA_READ;
+            when PREAMBLE_TAIL =>
+              if read_packet then reads := reads + 1; end if;
+              read_packet := false;
+            when others => null;
+          end case;
+        end if;
+        if receive = '1' and get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & rx) = PREAMBLE_TAIL then
+          reads := reads - 1;
+        end if;
+        if descriptors > 0 and bufdin_ready = '1' and bufdin_valid = '0' then
+          waiting_for_data <= waiting_for_data + 1;
+        end if;
+        if (rd_request and rd_grant) = '1' then descriptors := descriptors + 1; end if;
+        if (bufdin_ready and bufdin_valid and bufdin_last) = '1' then descriptors := descriptors - 1; end if;
+        if reads < 0 or reads > READ_DEPTH or descriptors < 0 or descriptors > READ_DEPTH then
+          err("Q: read credits out of range");
+        end if;
+        if reads > peak_reads then peak_reads <= reads; end if;
+        if descriptors > peak_descriptors then peak_descriptors <= descriptors; end if;
+      end if;
+    end if;
+  end process;
+
   checker : process (clk)
     variable flagged : boolean := false;
     variable stalled : boolean := false;
@@ -820,7 +899,7 @@ begin
     procedure present_read (idx, len, tag : natural; src : natural := 0; readback : boolean := false) is
       variable t : tag_t;
     begin
-      if SG = 1 then
+      if SG = 1 or DISJOINT then
         t := std_logic_vector(to_unsigned(tag mod 2**DMA_ACC_TAG_WIDTH, DMA_ACC_TAG_WIDTH));
       else
         t := (others => '0');
@@ -999,6 +1078,28 @@ begin
     report "esp_acc_dma_tb: scatter_gather = " & integer'image(SG) &
       ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) severity note;
 
+    if PACKET_LLC then
+      e0 := errors;
+      boot("Q3 two untagged LLC origins");
+      -- Adjacent virtual pages alternate physical memory tiles. Reverse the
+      -- two return packets with zero ID bits and wrap the slot indices.
+      m_swap <= true;
+      m_latency <= 64;
+      measure_reads <= true;
+      for i in 0 to 3 loop
+        rd_req("Q3 first", 2+i, 8, 2+i);
+        rd_req("Q3 second", CHUNK_BYTES/FLIT_BYTES+3+i, 12, 9+i);
+        wait_all("Q3", 2000);
+      end loop;
+      if peak_reads /= READ_DEPTH then err("Q3: unexpected downstream occupancy"); end if;
+      measure_reads <= false;
+      verdict("Q3", e0);
+      done <= true;
+      if errors = 0 then report "TB PASSED: two-LLC routing";
+      else report "TB FAILED: two-LLC routing" severity error; end if;
+      wait;
+    end if;
+
     if SG = 1 and AXI_OT < 0 and COH_MODE = ACC_COH_NONE then
       -------------------------------------------------------------------------
       e0 := errors;
@@ -1015,7 +1116,7 @@ begin
       rd_req("T2", 0, 16, 1);
       rd_req("T2", 100, 16, 2);
       wait_all("T2", 5000);
-      if MAX_OT > 1 and not DISJOINT then
+      if (MAX_OT > 1 and not DISJOINT) or (DISJOINT and READ_DEPTH = 2) then
         n := 2;
       else
         n := 1;
@@ -1434,12 +1535,89 @@ begin
       verdict("D6", e0);
     end if;
 
+    if DISJOINT then
+      e0 := errors;
+      boot("Q1 eight disjoint reads with one independent write");
+      m_latency <= 40;
+      measure_reads <= true;
+      started := now;
+      for i in 0 to 7 loop
+        rd_req("Q1", i*32, 16, i+1);
+        if i = 1 then wr_req("Q1", 512, 8); end if;
+      end loop;
+      wait_all("Q1", 8000, 0);
+      report "Q1 cycles / issued reads / accepted descriptors = " &
+        integer'image((now-started)/(10 ns)) & " / " & integer'image(peak_reads) &
+        " / " & integer'image(peak_descriptors);
+      report "Q1 IP ready cycles without read data = " & integer'image(waiting_for_data);
+      if AXI_PIPE then
+        report "Q1 two uncompleted AXI read bursts = " & std_logic'image(axi_two_seen);
+        if (axi_two_seen = '1') /= (READ_DEPTH = 2 and AXI_OT = 1) then
+          err("Q1: incorrect occupancy between AXI AR and RLAST");
+        end if;
+      end if;
+      if peak_reads /= READ_DEPTH or peak_descriptors /= READ_DEPTH then
+        err("Q1: requested depth was not observed at the downstream interface");
+      end if;
+      measure_reads <= false;
+      tick(20);
+      verdict("Q1", e0);
+
+      if READ_DEPTH = 2 then
+        e0 := errors;
+        boot("Q2 full queue, blocked IP, write progress and same-edge slot reuse");
+        hold_read <= true;
+        m_swap <= COH_MODE = ACC_COH_NONE and AXI_OT < 0;
+        m_latency <= 60;
+        rd_req("Q2", 0, 16, 2);
+        rd_req("Q2 full fragment", 512, 256, 6);
+        wr_req("Q2", 1024, 8);
+        present_read(64, 8, 9);
+        for i in 0 to 4000 loop
+          tick(1);
+          if rd_grant = '1' then err("Q2: overwrote a live descriptor"); exit; end if;
+          exit when w_flits_rx = w_flits_exp and bufdin_valid = '1';
+        end loop;
+        if exp_rd /= 0 or w_flits_rx /= w_flits_exp then err("Q2: stalled IP blocked writer"); end if;
+        hold_read <= false;
+        for i in 0 to 1000 loop
+          tick(1);
+          exit when rd_grant = '1';
+          if i = 1000 then err("Q2: replacement request timed out"); end if;
+        end loop;
+        if (bufdin_valid and bufdin_ready and bufdin_last) /= '1' then err("Q2: slot reuse missed tail"); end if;
+        rd_request <= '0';
+        acc_done <= '1'; tick(1); acc_done <= '0';
+        if bank(STATUS_REG)(STATUS_BIT_DONE) = '1' then err("Q2: premature DONE"); end if;
+        wait_all("Q2", 30000);
+        wait_done("Q2", false);
+        m_swap <= false;
+        verdict("Q2", e0);
+
+        e0 := errors;
+        boot("Q4 software reset drains two reads before restart");
+        hold_read <= true;
+        rd_req("Q4", 0, 12, 11);
+        rd_req("Q4", 64, 12, 12);
+        apb_write(CMD_REG, x"00000000");
+        tick(50);
+        if acc_soft_reset_seen = '1' then err("Q4: reset with accepted reads outstanding"); end if;
+        hold_read <= false;
+        wait_all("Q4 drain", 5000);
+        if acc_soft_reset_seen /= '1' then err("Q4: reset missing after drain"); end if;
+        start_run("Q4 restart");
+        rd_req("Q4 restart", 32, 8, 13);
+        wait_all("Q4 restart", 5000);
+        verdict("Q4", e0);
+      end if;
+    end if;
+
     if errors = 0 then
       report "TB PASSED: esp_acc_dma (scatter_gather = " & integer'image(SG) &
-        ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", split_issue = " & boolean'image(SPLIT_ISSUE) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
+        ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", split_issue = " & boolean'image(SPLIT_ISSUE) & ", read_depth = " & integer'image(READ_DEPTH) & ", axi_pipe = " & boolean'image(AXI_PIPE) & ", packet_llc = " & boolean'image(PACKET_LLC) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
     else
       report "TB FAILED: esp_acc_dma, " & integer'image(errors) & " errors (scatter_gather = " &
-        integer'image(SG) & ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", split_issue = " & boolean'image(SPLIT_ISSUE) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
+        integer'image(SG) & ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", split_issue = " & boolean'image(SPLIT_ISSUE) & ", read_depth = " & integer'image(READ_DEPTH) & ", axi_pipe = " & boolean'image(AXI_PIPE) & ", packet_llc = " & boolean'image(PACKET_LLC) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
     end if;
     done <= true;
     wait;

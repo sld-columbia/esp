@@ -7,12 +7,12 @@
 module dma_axi_test_memory
     import esp_global_sv::*;
     import noc2aximst_pkg::*;
-#(parameter int multi_ot = 1) (
+#(parameter int multi_ot = 1, parameter int accept_two_reads = 0) (
     input  logic clk, rst, req_push, rsp_pop,
     input  logic [DMA_NOC_FLIT_SIZE-1:0] req_data,
     output logic req_full, rsp_empty,
     output logic [DMA_NOC_FLIT_SIZE-1:0] rsp_data,
-    output logic write_beat
+    output logic write_beat, two_reads
 );
     localparam int DEPTH = 8;
     logic [DMA_NOC_FLIT_SIZE-1:0] requests[DEPTH], replies[DEPTH];
@@ -58,7 +58,15 @@ module dma_axi_test_memory
     logic [63:0] w_data, r_data;
     logic [7:0] w_strb;
     int unsigned read_left, write_left, latency;
-    wire ar_ready = read_left == 0;
+    // Optional two-entry AXI target. Accepted ARs age independently and R
+    // bursts drain in order. Both slots contain real, uncompleted AXI bursts.
+    logic pending;
+    logic [31:0] pending_addr;
+    logic [7:0] pending_len;
+    logic [1:0] pending_id;
+    int unsigned pending_latency;
+    wire ar_ready = !pending && (read_left == 0 || accept_two_reads != 0);
+    assign two_reads = pending && read_left != 0;
     wire aw_ready = write_left == 0 && !b_valid;
     wire r_valid = read_left != 0 && latency == 0;
     wire w_ready = write_left != 0;
@@ -92,21 +100,39 @@ module dma_axi_test_memory
     always @(posedge clk) begin
         if (!rst) begin
             read_left <= 0;
+            pending <= 0;
+            pending_latency <= 0;
             write_left <= 0;
             latency <= 0;
             b_valid <= 0;
             memory.delete();
         end else begin
-            if (ar_valid && ar_ready) begin
-                read_addr <= ar_addr;
-                read_left <= int'(ar_len) + 1;
-                r_id <= ar_id;
-                latency <= 12;
+            if (pending_latency != 0) pending_latency <= pending_latency - 1;
+            if (read_left == 0 && pending) begin
+                read_addr <= pending_addr;
+                read_left <= int'(pending_len) + 1;
+                r_id <= pending_id;
+                latency <= pending_latency;
+                pending <= 0;
             end else if (latency != 0) begin
                 latency <= latency - 1;
             end else if (r_valid && r_ready) begin
                 read_addr <= read_addr + 8;
                 read_left <= read_left - 1;
+            end
+            if (ar_valid && ar_ready) begin
+                if (read_left == 0) begin
+                    read_addr <= ar_addr;
+                    read_left <= int'(ar_len) + 1;
+                    r_id <= ar_id;
+                    latency <= 12;
+                end else begin
+                    pending <= 1;
+                    pending_addr <= ar_addr;
+                    pending_len <= ar_len;
+                    pending_id <= ar_id;
+                    pending_latency <= 12;
+                end
             end
             if (b_ready && b_valid) b_valid <= 0;
             if (aw_valid && aw_ready) begin

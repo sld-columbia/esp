@@ -28,7 +28,7 @@ if [[ ${2:-} == --coherent ]]; then
   grep -q "DMA SUBWORD TB PASSED" dma_cache_subword.log
 fi
 run_case() {
-  local sg="$1" mode="$2" proxy="$3" coh="${4:-0}" private="${5:-true}"
+  local sg="$1" mode="$2" proxy="$3" coh="${4:-0}" private="${5:-true}" packet="${6:-false}" pipe="${7:-false}"
   local -a tops=(work.esp_acc_dma_tb) sim_opts=()
   local log="dma_tb_sg${sg}_disjoint_${mode}_axi${proxy}.log"
   if [[ "$mode" == false && "$proxy" == -1 ]]; then
@@ -39,7 +39,9 @@ run_case() {
     tops+=(work.glbl)
     sim_opts+=(-voptargs=-O0)
   fi
-  vsim -c -quiet -t 1ps "${sim_opts[@]}" -gSPLIT_ISSUE="${SPLIT_DMA_ISSUE:-false}" -gSG="$sg" -gDISJOINT="$mode" -gAXI_OT="$proxy" -gCOH_MODE="$coh" -gPRIVATE_L2="$private" "${tops[@]}" -do "run -all; quit -f" | tee "$log"
+  if [[ "$packet" == true ]]; then log="dma_tb_routing_coh${coh}.log"; fi
+  if [[ "$pipe" == true ]]; then log="dma_tb_sg${sg}_pipelined_axi${proxy}.log"; fi
+  vsim -c -quiet -t 1ps -gAXI_PIPE="$pipe" -gPACKET_LLC="$packet" "${sim_opts[@]}" -gREAD_DEPTH="${DISJOINT_READ_DEPTH:-1}" -gSPLIT_ISSUE="${SPLIT_DMA_ISSUE:-false}" -gSG="$sg" -gDISJOINT="$mode" -gAXI_OT="$proxy" -gCOH_MODE="$coh" -gPRIVATE_L2="$private" "${tops[@]}" -do "run -all; quit -f" | tee "$log"
   grep -q "TB PASSED" "$log"
 }
 for sg in 1 0; do
@@ -53,5 +55,10 @@ for sg in 1 0; do
       for coh in 1 2 3; do run_case "$sg" "$mode" -1 "$coh"; done
       run_case "$sg" "$mode" -1 3 false
     done
+  else
+    for proxy in 0 1; do run_case "$sg" true "$proxy" 0 true false true; done
   fi
 done
+if [[ ${2:-} == --coherent ]]; then
+  run_case 1 true -1 1 true true
+fi

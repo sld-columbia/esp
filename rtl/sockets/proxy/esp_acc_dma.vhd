@@ -62,7 +62,8 @@ entity esp_acc_dma is
     has_l2             : integer range 0 to 1                 := 1;
     tlb_entries        : integer                              := 256;
     disjoint_dma       : boolean                              := false;
-    split_dma_issue    : boolean                              := false);
+    split_dma_issue    : boolean                              := false;
+    disjoint_read_depth : integer range 1 to 2                := 1);
   port (
     rst           : in  std_ulogic;
     clk           : in  std_ulogic;
@@ -151,6 +152,13 @@ architecture rtl of esp_acc_dma is
   constant empty_descriptor : dma_descriptor :=
     ('0', (others => '0'), (others => '0'), (others => '0'));
   constant SPLIT_ISSUE_ENABLED : boolean := disjoint_dma and split_dma_issue;
+  constant QUEUED_READS : boolean := disjoint_dma and disjoint_read_depth = 2;
+  signal any_reads, read_space, read_eligible, capture_read, capture_write : std_ulogic;
+  signal fragment_units : unsigned(31 downto 0);
+  signal slot_wire_id : dma_tran_id_type;
+  signal queue_valid, queue_last, queue_rx_pop : std_ulogic;
+  signal queue_data : std_logic_vector(DMA_NOC_WIDTH - 1 downto 0);
+  signal queue_tag : std_logic_vector(DMA_ACC_TAG_WIDTH - 1 downto 0);
   type read_issue_state is (ri_idle, ri_translate, ri_header, ri_address, ri_length, ri_private);
   type write_issue_state is (wi_idle, wi_translate, wi_header, wi_address, wi_length, wi_private, wi_data);
   signal read_issue, next_read_issue : read_issue_state;
@@ -511,12 +519,12 @@ begin  -- rtl
     and bankreg(P2P_REG)(P2P_BIT_DST_IS_P2P) = '0'
     and (rd_request = '0' or unsigned(rd_source) = 0)
     and (wr_request = '0' or unsigned(wr_ndests) = 0) else '0';
-  disjoint_busy <= read_desc.valid or write_desc.valid;
+  disjoint_busy <= any_reads or write_desc.valid;
   disjoint_mode <= '1' when disjoint_busy = '1' or
     (plain_requests = '1' and dma_state = running and tlb_req_ready = '1'
      and pending_dma_read = '0' and pending_dma_write = '0' and ot_read_count = 0) else '0';
 
-  accept_read <= rd_request and not read_desc.valid when disjoint_mode = '1'
+  accept_read <= rd_request and read_space when disjoint_mode = '1'
     and plain_requests = '1' and bankreg(CMD_REG)(CMD_BIT_START) = '1'
     and (pending_acc_done or acc_done) = '0' else '0';
   accept_write <= wr_request and not write_desc.valid when disjoint_mode = '1'
@@ -525,14 +533,14 @@ begin  -- rtl
   rd_grant <= accept_read when disjoint_mode = '1' else legacy_rd_grant;
   wr_grant <= accept_write when disjoint_mode = '1' else legacy_wr_grant;
 
-  issue_read <= read_desc.valid when disjoint_mode = '1' and read_reply = no_reply else
-                '0' when disjoint_mode = '1' or (dma_state = running and plain_requests = '1') else rd_request;
+  issue_read <= read_eligible when disjoint_mode = '1' else
+                '0' when dma_state = running and plain_requests = '1' else rd_request;
   issue_write <= write_desc.valid when disjoint_mode = '1' else
                  '0' when dma_state = running and plain_requests = '1' else wr_request;
 
   llc_read <= '1' when coherence = ACC_COH_LLC or coherence = ACC_COH_RECALL else '0';
 
-  llc_reply_buffer: if disjoint_dma and CFG_LLC_ENABLE /= 0 generate
+  llc_reply_buffer: if disjoint_dma and not QUEUED_READS and CFG_LLC_ENABLE /= 0 generate
     type reply_memory is array (0 to LLC_READ_FLITS - 1) of dma_noc_flit_type;
     signal words : reply_memory;
     signal write_ptr, read_ptr : unsigned(log2(LLC_READ_FLITS) downto 0);
@@ -570,67 +578,237 @@ begin  -- rtl
       end if;
     end process;
   end generate;
-  no_llc_reply_buffer: if not disjoint_dma or CFG_LLC_ENABLE = 0 generate
+  no_llc_reply_buffer: if not disjoint_dma or QUEUED_READS or CFG_LLC_ENABLE = 0 generate
     buffered_data <= (others => '0');
     buffered_pop <= '0';
     buffered_valid <= '0';
   end generate;
 
-  disjoint_descriptors: process (clk, rst)
-    variable fragment_units : unsigned(31 downto 0);
+  fragment_units <= shift_right(unsigned(dma_length), log2(DMA_NOC_WIDTH / 8)) when scatter_gather /= 0
+                    else shift_right(unsigned(dma_length), 2);
+  capture_read <= sample_flits and disjoint_mode when dma_state = rd_handshake or
+                  read_issue = ri_translate else '0';
+  capture_write <= sample_flits and disjoint_mode when dma_state = wr_handshake or
+                   write_issue = wi_translate else '0';
+
+  write_context: process(clk, rst)
   begin
     if rst = '0' then
-      read_desc <= empty_descriptor;
       write_desc <= empty_descriptor;
-      read_reply <= no_reply;
-      read_tag <= (others => '0');
       prefer_write <= '0';
     elsif rising_edge(clk) then
-      if accept_read = '1' then
-        read_desc <= ('1', unsigned(rd_index), unsigned(rd_length), rd_size);
-        read_tag <= rd_tag_in;
-      end if;
       if accept_write = '1' then
         write_desc <= ('1', unsigned(wr_index), unsigned(wr_length), wr_size);
       end if;
-
-      if disjoint_mode = '1' and sample_flits = '1' then
-        if scatter_gather /= 0 then
-          fragment_units := shift_right(unsigned(dma_length), log2(DMA_NOC_WIDTH / 8));
-        else
-          fragment_units := shift_right(unsigned(dma_length), 2);
-        end if;
-        if dma_state = rd_handshake or read_issue = ri_translate then
-          read_desc.index <= read_desc.index + fragment_units;
-          read_desc.remaining <= read_desc.remaining - fragment_units;
-          prefer_write <= '1';
-        elsif dma_state = wr_handshake or write_issue = wi_translate then
-          write_desc.index <= write_desc.index + fragment_units;
-          write_desc.remaining <= write_desc.remaining - fragment_units;
-          prefer_write <= '0';
-        end if;
+      if capture_read = '1' then
+        prefer_write <= '1';
+      elsif capture_write = '1' then
+        write_desc.index <= write_desc.index + fragment_units;
+        write_desc.remaining <= write_desc.remaining - fragment_units;
+        prefer_write <= '0';
       end if;
-      if read_sent = '1' then
-        -- Private L2 returns data directly. The two NoC paths prepend a header.
-        if coherence = ACC_COH_FULL then
-          read_reply <= deliver_data;
-        else
-          read_reply <= expect_header;
-        end if;
-      elsif read_reply = expect_header and dma_rcv_empty_int = '0' then
-        read_reply <= deliver_data;
-      elsif read_retired = '1' then
-        read_reply <= no_reply;
-        if read_desc.remaining = 0 then
-          read_desc.valid <= '0';
-        end if;
-      end if;
-      if write_retired = '1' and write_desc.remaining = 0 then
-        write_desc.valid <= '0';
-      end if;
+      if write_retired = '1' and write_desc.remaining = 0 then write_desc.valid <= '0'; end if;
     end if;
   end process;
 
+  one_read: if not QUEUED_READS generate
+    any_reads <= read_desc.valid;
+    read_space <= not read_desc.valid;
+    read_eligible <= read_desc.valid when read_reply = no_reply else '0';
+    slot_wire_id <= (others => '0');
+    queue_valid <= '0';
+    queue_last <= '0';
+    queue_rx_pop <= '0';
+    queue_tag <= (others => '0');
+    queue_data <= (others => '0');
+    context_reg: process(clk, rst)
+    begin
+      if rst = '0' then
+        read_desc <= empty_descriptor;
+        read_reply <= no_reply;
+        read_tag <= (others => '0');
+      elsif rising_edge(clk) then
+        if accept_read = '1' then
+          read_desc <= ('1', unsigned(rd_index), unsigned(rd_length), rd_size);
+          read_tag <= rd_tag_in;
+        end if;
+        if capture_read = '1' then
+          read_desc.index <= read_desc.index + fragment_units;
+          read_desc.remaining <= read_desc.remaining - fragment_units;
+        end if;
+        if read_sent = '1' then
+          if coherence = ACC_COH_FULL then read_reply <= deliver_data;
+          else read_reply <= expect_header; end if;
+        elsif read_reply = expect_header and dma_rcv_empty_int = '0' then
+          read_reply <= deliver_data;
+        elsif read_retired = '1' then
+          read_reply <= no_reply;
+          if read_desc.remaining = 0 then read_desc.valid <= '0'; end if;
+        end if;
+      end if;
+    end process;
+  end generate;
+
+  -- Each slot reserves a complete fragment before it is issued. This lets a
+  -- younger packet leave the NoC even if the accelerator stalls the older one.
+  two_reads: if QUEUED_READS generate
+    type desc_pair is array (0 to 1) of dma_descriptor;
+    type tag_pair is array (0 to 1) of std_logic_vector(DMA_ACC_TAG_WIDTH - 1 downto 0);
+    type tile_pair is array (0 to 1) of std_logic_vector(2 * YX_WIDTH - 1 downto 0);
+    constant OFFSET_BITS : positive := log2(DISJOINT_PACKET_FLITS);
+    subtype cursor is unsigned(OFFSET_BITS downto 0);
+    type cursor_pair is array (0 to 1) of cursor;
+    type payload_ram is array (0 to 2 * DISJOINT_PACKET_FLITS - 1) of dma_noc_flit_type;
+    signal descriptors : desc_pair;
+    signal tags : tag_pair;
+    signal destination : tile_pair;
+    signal allocated, issuing, oldest, packet_slot, incoming : natural range 0 to 1;
+    signal pending, waiting : std_logic_vector(0 to 1);
+    signal in_packet, take_header, take_data, input_tail, pop, fragment_tail, retire : std_ulogic;
+    signal wp, rp : cursor_pair;
+    signal write_address, next_address : natural range 0 to 2 * DISJOINT_PACKET_FLITS - 1;
+    signal words : payload_ram;
+    signal stored_word, bypass_word, front : dma_noc_flit_type;
+    signal bypass : std_ulogic;
+  begin
+    read_desc <= descriptors(issuing);
+    any_reads <= descriptors(0).valid or descriptors(1).valid;
+    read_space <= not descriptors(allocated).valid or retire when allocated = oldest else
+                  not descriptors(allocated).valid;
+    read_eligible <= descriptors(issuing).valid and not pending(issuing);
+    slot_wire_id <= std_logic_vector(to_unsigned(issuing, DMA_TRAN_ID_WIDTH));
+    read_reply <= no_reply;
+    read_tag <= (others => '0');
+
+    -- In-order issue within each descriptor. Only its final fragment can
+    -- overlap the next descriptor. A slot cannot be reused before IP retirement.
+    contexts: process(clk, rst)
+    begin
+      if rst = '0' then
+        allocated <= 0;
+        issuing <= 0;
+        oldest <= 0;
+        descriptors <= (others => empty_descriptor);
+        tags <= (others => (others => '0'));
+        pending <= (others => '0');
+      elsif rising_edge(clk) then
+        if capture_read = '1' then
+          descriptors(issuing).remaining <= descriptors(issuing).remaining - fragment_units;
+          descriptors(issuing).index <= descriptors(issuing).index + fragment_units;
+        end if;
+        if read_sent = '1' then
+          pending(issuing) <= '1';
+          if descriptors(issuing).remaining = 0 then issuing <= 1 - issuing; end if;
+        end if;
+        if pop = '1' and fragment_tail = '1' then
+          pending(oldest) <= '0';
+        end if;
+        if retire = '1' then
+          descriptors(oldest).valid <= '0';
+          oldest <= 1 - oldest;
+        end if;
+        if accept_read = '1' then
+          descriptors(allocated) <= ('1', unsigned(rd_index), unsigned(rd_length), rd_size);
+          tags(allocated) <= rd_tag_in;
+          allocated <= 1 - allocated;
+        end if;
+      end if;
+    end process;
+
+    -- The uncached proxy echoes the slot ID. Each LLC serializes its own
+    -- DMA replies; different LLCs can reply in either order. Private L2
+    -- streams commands in acceptance order without a reply header.
+    match_reply: process(in_packet, packet_slot, coherence, llc_read, oldest,
+                         waiting, destination, dma_rcv_data_out_int)
+      variable origin : std_logic_vector(2 * YX_WIDTH - 1 downto 0);
+      variable id : dma_tran_id_type;
+    begin
+      origin := get_origin_y(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out_int) &
+                get_origin_x(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out_int);
+      incoming <= oldest;
+      if in_packet = '1' then
+        incoming <= packet_slot;
+      elsif coherence = ACC_COH_NONE then
+        id := get_dma_tran_id(dma_rcv_data_out_int);
+        if id(0) = '1' then incoming <= 1; else incoming <= 0; end if;
+      elsif waiting(oldest) = '0' or
+            (llc_read = '1' and waiting(1 - oldest) = '1' and
+             origin /= destination(oldest) and origin = destination(1 - oldest)) then
+        incoming <= 1 - oldest;
+      end if;
+    end process;
+    take_header <= waiting(incoming) and not dma_rcv_empty_int when
+                     in_packet = '0' and coherence /= ACC_COH_FULL else '0';
+    take_data <= not dma_rcv_empty_int when in_packet = '1' or
+                    (coherence = ACC_COH_FULL and waiting(incoming) = '1') else '0';
+    input_tail <= '1' when get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out_int)
+                          = PREAMBLE_TAIL else '0';
+    queue_rx_pop <= take_header or take_data;
+
+    receive: process(clk, rst)
+    begin
+      if rst = '0' then
+        waiting <= (others => '0');
+        in_packet <= '0';
+        packet_slot <= 0;
+        destination <= (others => (others => '0'));
+        wp <= (others => (others => '0'));
+        rp <= (others => (others => '0'));
+      elsif rising_edge(clk) then
+        if read_sent = '1' then
+          waiting(issuing) <= '1';
+          destination(issuing) <= get_destination_y(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & header_r) &
+                                  get_destination_x(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & header_r);
+        end if;
+        if take_header = '1' or take_data = '1' then
+          waiting(incoming) <= '0';
+          packet_slot <= incoming;
+          in_packet <= not (take_data and input_tail);
+        end if;
+        if take_data = '1' then wp(incoming) <= wp(incoming) + 1; end if;
+        if pop = '1' then rp(oldest) <= rp(oldest) + 1; end if;
+      end if;
+    end process;
+
+    -- A synchronous read port prefetches the next IP beat, including across
+    -- a descriptor boundary. Forward a coincident write explicitly so the
+    -- memory primitive's read-during-write mode does not affect the result.
+    write_address <= incoming * DISJOINT_PACKET_FLITS + to_integer(wp(incoming)(OFFSET_BITS-1 downto 0));
+    prefetch: process(oldest, rp, pop, retire)
+      variable slot : natural range 0 to 1;
+      variable offset : cursor;
+    begin
+      slot := oldest;
+      offset := rp(oldest);
+      if retire = '1' then
+        slot := 1 - oldest;
+        offset := rp(slot);
+      elsif pop = '1' then
+        offset := offset + 1;
+      end if;
+      next_address <= slot * DISJOINT_PACKET_FLITS + to_integer(offset(OFFSET_BITS-1 downto 0));
+    end process;
+    storage: process(clk)
+    begin
+      if rising_edge(clk) then
+        if take_data = '1' then words(write_address) <= dma_rcv_data_out_int; end if;
+        stored_word <= words(next_address);
+        bypass <= '0';
+        if take_data = '1' and write_address = next_address then
+          bypass <= '1';
+          bypass_word <= dma_rcv_data_out_int;
+        end if;
+      end if;
+    end process;
+    front <= bypass_word when bypass = '1' else stored_word;
+    queue_valid <= '1' when wp(oldest) /= rp(oldest) else '0';
+    pop <= queue_valid and bufdin_ready;
+    fragment_tail <= '1' when get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & front) = PREAMBLE_TAIL else '0';
+    queue_last <= fragment_tail when descriptors(oldest).remaining = 0 else '0';
+    retire <= pop and queue_last;
+    queue_data <= fix_endian(front(DMA_NOC_WIDTH - 1 downto 0), descriptors(oldest).size);
+    queue_tag <= tags(oldest);
+  end generate;
 
   -----------------------------------------------------------------------------
   -- IRQ packet
@@ -957,7 +1135,11 @@ begin  -- rtl
       dma_tran_id_r <= (others => '0');
     elsif clk'event and clk = '1' then  -- rising clock edge
       if sample_flits = '1' then
-        header_r <= header;
+        if QUEUED_READS and capture_read = '1' and coherence = ACC_COH_NONE then
+          header_r <= set_dma_tran_id(header, slot_wire_id);
+        else
+          header_r <= header;
+        end if;
         payload_address_r <= payload_address;
         payload_length_r <= payload_length;
         dma_tran_id_r <= dma_tran_id;
@@ -1090,7 +1272,8 @@ begin  -- rtl
                           rd_source, tlb_req_ready, read_size_fifo, disjoint_mode, disjoint_busy,
                           issue_read, issue_write, prefer_write, read_reply, read_desc, read_tag,
                           acc_tag_from_tlb, acc_req_last_from_tlb, llc_read,
-                          buffered_pop, buffered_valid, buffered_data, read_issue, write_issue, release_translation)
+                          buffered_pop, buffered_valid, buffered_data, read_issue, write_issue, release_translation,
+                          queue_rx_pop, queue_valid, queue_last, queue_data, queue_tag)
     variable want_read, want_write : boolean;
     variable reply_flit : dma_noc_flit_type;
     variable payload_data : dma_noc_flit_type;
@@ -1819,7 +2002,17 @@ begin  -- rtl
     -- exclusive. Each owns the input FIFO until its response drains.
     ---------------------------------------------------------------------------
     -- The read return and write injection can retire on the same edge.
-    if read_reply = expect_header and dma_rcv_empty_int = '0' then
+    if QUEUED_READS and disjoint_busy = '1' then
+      dma_rcv_rdreq_int <= queue_rx_pop;
+      bufdin_valid <= queue_valid;
+      bufdin_last <= queue_last and queue_valid;
+      bufdin_data <= queue_data;
+      bufdin_tag <= queue_tag;
+      if queue_valid = '1' then
+        read_burst <= '1';
+        burst <= '1';
+      end if;
+    elsif read_reply = expect_header and dma_rcv_empty_int = '0' then
       dma_rcv_rdreq_int <= '1';
     elsif read_reply = deliver_data then
       if llc_read = '1' then

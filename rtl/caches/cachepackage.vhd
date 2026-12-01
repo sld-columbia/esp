@@ -258,7 +258,8 @@ package cachepackage is
       cache_y     : yx_vec(0 to 2**NL2_MAX_LOG2 - 1);
       cache_x     : yx_vec(0 to 2**NL2_MAX_LOG2 - 1);
       cache_tile_id : cache_attribute_array;
-      disjoint_dma : boolean := false);
+      disjoint_dma : boolean := false;
+      disjoint_read_depth : integer range 1 to 2 := 1);
     port (
       rst : in std_ulogic;
       clk : in std_ulogic;

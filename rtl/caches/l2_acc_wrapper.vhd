@@ -41,7 +41,8 @@ entity l2_acc_wrapper is
     cache_y     : yx_vec(0 to 2**NL2_MAX_LOG2 - 1);
     cache_x     : yx_vec(0 to 2**NL2_MAX_LOG2 - 1);
     cache_tile_id : cache_attribute_array;
-    disjoint_dma : boolean := false);
+    disjoint_dma : boolean := false;
+    disjoint_read_depth : integer range 1 to 2 := 1);
   port (
     rst : in std_ulogic;
     clk : in std_ulogic;
@@ -228,6 +229,8 @@ architecture rtl of l2_acc_wrapper is
     line            => (others => '0'),
     cnt             => 0);
 
+  signal read_cmd, read_taken, bridge_ready : std_ulogic;
+  signal read_addr, read_len : addr_t;
   signal req_acc_reg      : req_acc_reg_type;
   signal req_acc_reg_next : req_acc_reg_type;
 
@@ -747,7 +750,42 @@ begin  -- architecture rtl of l2_acc_wrapper
 -------------------------------------------------------------------------------
 -- FSM: L2 flush management
 -------------------------------------------------------------------------------
-  flush_hold <= dma_read or dma_write or (not cpu_req_ready);
+  single_read_cmd: if not disjoint_dma or disjoint_read_depth = 1 generate
+    read_cmd <= dma_read;
+    read_addr <= dma_address;
+    read_len <= dma_length;
+    dma_ready <= bridge_ready;
+  end generate;
+  -- One active command in the cache frontend and one waiting command.
+  -- Stores may still use the cache port while an older line is returning.
+  queued_read_cmd: if disjoint_dma and disjoint_read_depth = 2 generate
+    signal queued : std_ulogic;
+    signal addr, length : addr_t;
+  begin
+    read_cmd <= queued or dma_read;
+    read_addr <= addr when queued = '1' else dma_address;
+    read_len <= length when queued = '1' else dma_length;
+    dma_ready <= (not queued or read_taken) when dma_read = '1' else bridge_ready;
+    queue: process(clk, rst)
+    begin
+      if rst = '0' then
+        queued <= '0';
+        addr <= (others => '0');
+        length <= (others => '0');
+      elsif rising_edge(clk) then
+        if dma_read = '1' and ((queued = '0' and read_taken = '0') or
+                               (queued = '1' and read_taken = '1')) then
+          queued <= '1';
+          addr <= dma_address;
+          length <= dma_length;
+        elsif read_taken = '1' then
+          queued <= '0';
+        end if;
+      end if;
+    end process;
+  end generate;
+
+  flush_hold <= read_cmd or dma_write or (not cpu_req_ready);
 
   fsm_flush : process (flush_state, flush, flush_ready, flush_hold)
 
@@ -818,7 +856,7 @@ begin  -- architecture rtl of l2_acc_wrapper
 -- FSM: Bridge from accelerator wrapper to L2 cache frontend input
 -------------------------------------------------------------------------------
   fsm_req_acc : process (req_acc_reg, cpu_req_ready,
-                         dma_read, dma_write, dma_length, dma_address,
+                         dma_read, dma_write, read_cmd, read_len, read_addr, dma_address,
                          dma_snd_valid, dma_snd_data, dma_rcv_ready,
                          rd_rsp_valid, rd_rsp_data_line, spandex_conf)
 
@@ -832,7 +870,8 @@ begin  -- architecture rtl of l2_acc_wrapper
     read_uses_port := false;
 
     -- default values of output signals
-    dma_ready <= '0';
+    bridge_ready <= '0';
+    read_taken <= '0';
     dma_snd_ready <= '0';
 
     dma_rcv_valid <= '0';
@@ -852,7 +891,7 @@ begin  -- architecture rtl of l2_acc_wrapper
     -- Preserve ready in an idle bridge, including clients that sample it
     -- before asserting a command.
     if req_acc_reg.state = idle and req_acc_reg.store_active = '0' then
-      dma_ready <= cpu_req_ready;
+      bridge_ready <= cpu_req_ready;
     end if;
 
     case req_acc_reg.state is
@@ -860,31 +899,32 @@ begin  -- architecture rtl of l2_acc_wrapper
       -- IDLE
       when idle =>
 
-        if cpu_req_ready = '1' and dma_read = '1' and
+        if cpu_req_ready = '1' and read_cmd = '1' and
            (disjoint_dma or req_acc_reg.store_active = '0') then
-          dma_ready <= '1';
+          if dma_write = '0' then bridge_ready <= '1'; end if;
+          read_taken <= '1';
           read_uses_port := true;
 
           cpu_req_valid        <= '1';
           cpu_req_data_cpu_msg <= CPU_READ;
-          cpu_req_data_addr    <= dma_address;
+          cpu_req_data_addr    <= read_addr;
           cpu_req_data_dcs_en  <= spandex_conf(0);
           cpu_req_data_use_owner_pred <= spandex_conf(1);
           cpu_req_data_dcs     <= spandex_conf(3 downto 2);
           cpu_req_data_pred_cid <= spandex_conf(7 downto 4);
 
-          reg.offset := to_integer(unsigned(dma_address(W_OFF_RANGE_HI downto W_OFF_RANGE_LO)));
+          reg.offset := to_integer(unsigned(read_addr(W_OFF_RANGE_HI downto W_OFF_RANGE_LO)));
 
-          if to_integer(unsigned(dma_length)) < (WORDS_PER_LINE - reg.offset) then
-            reg.valid_words_cnt := to_integer(unsigned(dma_length));
-            reg.msw := to_integer(unsigned(dma_length)) + (reg.offset - 1);
+          if to_integer(unsigned(read_len)) < (WORDS_PER_LINE - reg.offset) then
+            reg.valid_words_cnt := to_integer(unsigned(read_len));
+            reg.msw := to_integer(unsigned(read_len)) + (reg.offset - 1);
           else
             reg.valid_words_cnt := WORDS_PER_LINE - reg.offset;
             reg.msw := WORDS_PER_LINE - 1;
           end if;
 
-          reg.addr       := dma_address + (reg.valid_words_cnt * BYTES_PER_WORD);
-          reg.length     := dma_length - std_logic_vector(to_unsigned(reg.valid_words_cnt, ADDR_BITS));
+          reg.addr       := read_addr + (reg.valid_words_cnt * BYTES_PER_WORD);
+          reg.length     := read_len - std_logic_vector(to_unsigned(reg.valid_words_cnt, ADDR_BITS));
 
           reg.state := wait_rsp;
 
@@ -980,7 +1020,7 @@ begin  -- architecture rtl of l2_acc_wrapper
     -- each accepted line leaves cycles for stores while its words drain.
     if dma_write = '1' and dma_read = '0' and req_acc_reg.store_active = '0' and
        (disjoint_dma or (req_acc_reg.state = idle and cpu_req_ready = '1')) then
-      dma_ready <= '1';
+      bridge_ready <= '1';
       reg.store_active := '1';
       if disjoint_dma then
         reg.store_addr := dma_address;

@@ -11,7 +11,7 @@ use work.amba.all;
 use work.genacc.all;
 
 entity dma_cache_test_memory is
-  generic (private_l2, disjoint_dma : boolean);
+  generic (private_l2, disjoint_dma : boolean; read_depth : integer range 1 to 2 := 1);
   port (
     clk, rst, rd_cmd, wr_cmd : in std_ulogic;
     length, address : in addr_t;
@@ -67,7 +67,7 @@ begin
     l2_full <= not l2_ready;
     l2_empty <= not l2_valid;
     l2: entity work.l2_acc_wrapper
-      generic map (disjoint_dma => disjoint_dma, sets => CFG_ACC_L2_SETS, ways => CFG_ACC_L2_WAYS,
+      generic map (disjoint_dma => disjoint_dma, disjoint_read_depth => read_depth, sets => CFG_ACC_L2_SETS, ways => CFG_ACC_L2_WAYS,
         mem_info => (others => tile_mem_info_none), cache_y => (others => zero_xy),
         cache_x => (1 => one_xy, others => zero_xy), cache_tile_id => (others => 1))
       port map (clk => clk, rst => rst, local_x => one_xy, local_y => zero_xy, tile_id => 1,

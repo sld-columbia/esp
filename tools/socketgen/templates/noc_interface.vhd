@@ -283,6 +283,7 @@ begin
     -- Private cache
     l2_acc_wrapper_1: l2_acc_wrapper
       generic map (
+        -- <<disjoint_read_depth>>
         -- <<disjoint_dma>>
         tech          => tech,
         sets          => sets,
@@ -354,6 +355,7 @@ begin
   esp_acc_dma_1 : esp_acc_dma
     generic map (
       -- <<split_dma_issue>>
+      -- <<disjoint_read_depth>>
       -- <<disjoint_dma>>
       tech               => tech,
       mem_num            => mem_num,
