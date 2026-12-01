@@ -3,8 +3,8 @@
 
 # From a VC707 build with generated SoCGen/SocketGen packages:
 # vivado -mode batch -source <path>/synth_dma_area.tcl -tclargs . results
-if {$argc < 2 || $argc > 3 || ($argc == 3 && [lindex $argv 2] ni {"split-issue" "queued-reads"})} {
-    error "Expected board directory, output directory and optional split-issue or queued-reads"
+if {$argc < 2 || $argc > 3 || ($argc == 3 && [lindex $argv 2] ni {"split-issue" "queued-reads" "queued-writes-r1" "queued-writes-r2"})} {
+    error "Expected board directory, output directory and optional split-issue, queued-reads, or queued-writes-r1/r2"
 }
 set board [file normalize [lindex $argv 0]]
 set results [file normalize [lindex $argv 1]]
@@ -42,6 +42,9 @@ foreach mode {false true} {
         if {[lindex $argv 2] eq "queued-reads"} {
             set depth [expr {$mode ? 2 : 1}]
             set generics [list disjoint_dma=true split_dma_issue=true disjoint_read_depth=$depth]
+        } elseif {[regexp {^queued-writes-r([12])$} [lindex $argv 2] -> reads]} {
+            set depth [expr {$mode ? 2 : 1}]
+            set generics [list disjoint_dma=true split_dma_issue=true disjoint_read_depth=$reads disjoint_write_depth=$depth]
         } else {
             set generics [list disjoint_dma=true split_dma_issue=$mode]
         }

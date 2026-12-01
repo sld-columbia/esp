@@ -60,6 +60,7 @@ entity esp_acc_dma_tb is
     SG : integer range 0 to 1 := 1;
     DISJOINT : boolean := false;
     SPLIT_ISSUE : boolean := false;
+    WRITE_DEPTH : integer range 1 to 2 := 1;
     READ_DEPTH : integer range 1 to 2 := 1;
     PACKET_LLC : boolean := false;
     AXI_PIPE : boolean := false;
@@ -227,11 +228,11 @@ architecture tb of esp_acc_dma_tb is
     generic (multi_ot, accept_two_reads : integer);
     port (
       clk, rst             : in std_logic;
-      req_push, rsp_pop    : in std_logic;
+      req_push, rsp_pop, delay_b : in std_logic;
       req_data             : in dma_noc_flit_type;
       req_full, rsp_empty  : out std_logic;
       rsp_data             : out dma_noc_flit_type;
-      write_beat, two_reads : out std_logic
+      write_beat, two_reads, two_writes, writes_drained : out std_logic
     );
   end component;
   component dma_cache_test_memory is
@@ -242,7 +243,7 @@ architecture tb of esp_acc_dma_tb is
       l2_tx, llc_tx : in dma_noc_flit_type;
       l2_full, l2_empty, llc_full, llc_empty : out std_ulogic;
       l2_rx, llc_rx : out dma_noc_flit_type;
-      flush : in std_ulogic; flushed : out std_ulogic);
+      flush : in std_ulogic; flushed, write_tail_consumed : out std_ulogic);
   end component;
   constant VIA_L2 : boolean := COH_MODE = ACC_COH_FULL and PRIVATE_L2;
   signal use_l2 : boolean;
@@ -256,6 +257,10 @@ architecture tb of esp_acc_dma_tb is
   signal socket_rx : dma_noc_flit_type;
   signal socket_empty, socket_full, llc_empty, llc_full : std_ulogic;
   signal axi_two, axi_two_seen : std_logic;
+  signal measure_writes : std_ulogic := '0';
+  signal peak_writes, peak_write_packets, write_packets, retired_writes : natural := 0;
+  signal axi_two_writes, axi_writes_drained, axi_write_overlap : std_logic;
+  signal llc_write_tail : std_ulogic;
   signal axi_write_beat, axi_full, model_full : std_logic;
 
   -- The accelerator model is idle between a software reset and the next start
@@ -274,6 +279,7 @@ begin
       disjoint_dma   => DISJOINT,
       split_dma_issue => SPLIT_ISSUE,
       disjoint_read_depth => READ_DEPTH,
+      disjoint_write_depth => WRITE_DEPTH,
       tech           => virtex7,
       mem_num        => 1 + boolean'pos(AXI_OT < 0 and (COH_MODE = ACC_COH_NONE or PACKET_LLC)),
       mem_info       => TB_MEM_INFO,
@@ -370,7 +376,7 @@ begin
     mem: dma_cache_test_memory generic map (PRIVATE_L2, DISJOINT, READ_DEPTH)
       port map (clk, rst, cache_read, cache_write, cache_length, cache_address, cache_ready,
         plain_send, plain_pop, llc_send, llc_pop, plain_tx, llc_tx,
-        l2_full, l2_empty, coherent_full, coherent_empty, l2_rx, cache_rx, cache_flush, flushed);
+        l2_full, l2_empty, coherent_full, coherent_empty, l2_rx, cache_rx, cache_flush, flushed, llc_write_tail);
     monitor: process(clk)
     begin
       if rising_edge(clk) and rst = '1' then
@@ -394,11 +400,14 @@ begin
       generic map (multi_ot => AXI_OT, accept_two_reads => boolean'pos(AXI_PIPE))
       port map (clk => clk, rst => rst, req_push => dma_snd_wrreq, rsp_pop => dma_rcv_rdreq,
                 req_data => dma_snd_data_in, req_full => axi_full, rsp_empty => dma_rcv_empty,
-                rsp_data => dma_rcv_data_out, write_beat => axi_write_beat, two_reads => axi_two);
+                rsp_data => dma_rcv_data_out, write_beat => axi_write_beat, two_reads => axi_two,
+                delay_b => measure_writes, two_writes => axi_two_writes, writes_drained => axi_writes_drained);
     count_writes: process(clk)
     begin
       if rising_edge(clk) then
         if axi_write_beat = '1' then w_flits_rx := w_flits_rx + 1; end if;
+        if measure_writes = '0' then axi_write_overlap <= '0';
+        elsif axi_two_writes = '1' then axi_write_overlap <= '1'; end if;
         if not measure_reads then axi_two_seen <= '0';
         elsif axi_two = '1' then axi_two_seen <= '1'; end if;
       end if;
@@ -731,6 +740,73 @@ begin
         end if;
         if reads > peak_reads then peak_reads <= reads; end if;
         if descriptors > peak_descriptors then peak_descriptors <= descriptors; end if;
+      end if;
+    end if;
+  end process;
+
+  -- Count write admission through final IP data beat. Separately count packets
+  -- from socket header/command to the target's tail handshake (injection for
+  -- the uncached path). AXI AW through B is observed independently at the slave.
+  write_occupancy: process(clk)
+    type lengths is array (0 to 1) of natural;
+    variable left_in_desc : lengths;
+    variable head, tail : natural range 0 to 1;
+    variable live, packets, issued, retired : integer;
+    variable send, finish : std_ulogic;
+    variable flit : dma_noc_flit_type;
+    variable msg : noc_msg_type;
+    variable in_write : boolean;
+  begin
+    if rising_edge(clk) then
+      if measure_writes = '0' then
+        head := 0; tail := 0; live := 0; packets := 0;
+        issued := 0; retired := 0; in_write := false;
+        peak_writes <= 0; peak_write_packets <= 0;
+        write_packets <= 0; retired_writes <= 0;
+      else
+        if (bufdout_valid and bufdout_ready) = '1' then
+          assert live > 0 report "write data without descriptor" severity failure;
+          left_in_desc(head) := left_in_desc(head) - 1;
+          if left_in_desc(head) = 0 then
+            head := 1 - head; live := live - 1; retired := retired + 1;
+          end if;
+        end if;
+        if (wr_request and wr_grant) = '1' then
+          assert live < WRITE_DEPTH report "write credit overrun" severity failure;
+          left_in_desc(tail) := to_integer(unsigned(wr_length));
+          if SG = 0 then left_in_desc(tail) := left_in_desc(tail) / 2; end if;
+          tail := 1 - tail; live := live + 1;
+        end if;
+        finish := '0';
+        if VIA_L2 then
+          if (cache_write and cache_ready) = '1' then
+            packets := packets + 1; issued := issued + 1;
+          end if;
+          if plain_send = '1' and get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & plain_tx) = PREAMBLE_TAIL then
+            finish := '1';
+          end if;
+        else
+          if COH_MODE = ACC_COH_NONE then send := plain_send; flit := plain_tx;
+          else send := llc_send; flit := llc_tx; end if;
+          if send = '1' then
+            case get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & flit) is
+              when PREAMBLE_HEADER =>
+                msg := get_msg_type(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & flit);
+                in_write := msg = DMA_FROM_DEV or msg = REQ_DMA_WRITE;
+                if in_write then packets := packets + 1; issued := issued + 1; end if;
+              when PREAMBLE_TAIL =>
+                if in_write and COH_MODE = ACC_COH_NONE then finish := '1'; end if;
+                in_write := false;
+              when others => null;
+            end case;
+          end if;
+          if COH_MODE /= ACC_COH_NONE then finish := llc_write_tail; end if;
+        end if;
+        if finish = '1' then packets := packets - 1; end if;
+        assert packets >= 0 report "write tail without issued packet" severity failure;
+        if packets > peak_write_packets then peak_write_packets <= packets; end if;
+        if live > peak_writes then peak_writes <= live; end if;
+        retired_writes <= retired; write_packets <= issued;
       end if;
     end if;
   end process;
@@ -1612,12 +1688,93 @@ begin
       end if;
     end if;
 
+    if DISJOINT then
+      e0 := errors;
+      boot("W1 eight disjoint writes and independent reads");
+      check_memory <= true;
+      measure_writes <= '1';
+      tick(1);
+      started := now;
+      issue_pair(0, 8, 512, 8);
+      for i in 1 to 7 loop
+        wr_req("W1", 512 + i*8, 8);
+        if i = 3 then rd_req("W1", 32, 8, 5); end if;
+      end loop;
+      wait_all("W1", 12000, 0);
+      report "W1 cycles / accepted peak / packet peak = " & integer'image((now-started)/(10 ns)) &
+             " / " & integer'image(peak_writes) & " / " & integer'image(peak_write_packets);
+      tick(1);
+      if peak_writes /= WRITE_DEPTH or retired_writes /= 8 or write_packets /= 8 or peak_write_packets < 1 then
+        err("W1: write grants, packets or retirements mismatch");
+      end if;
+      if AXI_OT >= 0 then
+        report "W1 two AXI writes awaiting B = " & std_logic'image(axi_write_overlap);
+        if axi_write_overlap /= '1' then err("W1: no two accepted AWs before B"); end if;
+        for i in 0 to 1000 loop
+          tick(1); exit when axi_writes_drained = '1';
+          if i = 1000 then err("W1: outstanding B responses did not drain"); end if;
+        end loop;
+      end if;
+      measure_writes <= '0';
+      n := 512;
+      if SG = 0 then n := n + to_integer(NOSG_DST_OFFSET - NOSG_SRC_OFFSET) / FLIT_BYTES; end if;
+      rd_req("W1 all writes read back", n, 64, 7, 0, true);
+      wait_all("W1 readback", 15000);
+      check_memory <= false;
+      verdict("W1", e0);
+
+      if WRITE_DEPTH = 2 then
+        e0 := errors;
+        boot("W2 fragmented head, full queue and final-tail replacement");
+        hold_write <= true; hold_read <= true; measure_writes <= '1';
+        issue_pair(0, 8, 500, 257);
+        wr_req("W2 second", 1024, 1);
+        if READ_DEPTH = 2 then rd_req("W2 second read", 32, 8, 6); end if;
+        present_write(1200, 17);
+        for i in 1 to 15 loop
+          tick(1);
+          if wr_grant = '1' then err("W2: third descriptor accepted while full"); end if;
+        end loop;
+        hold_read <= false; hold_write <= false; w_bp <= true;
+        n := 0;
+        for i in 1 to 30000 loop
+          tick(1);
+          if (bufdout_valid and bufdout_ready) = '1' then n := n + 1; end if;
+          exit when wr_grant = '1';
+          if i = 30000 then err("W2: queue failed to release credit"); end if;
+        end loop;
+        if n /= 257 then err("W2: replacement did not coincide with final descriptor beat"); end if;
+        wr_request <= '0';
+        acc_done <= '1'; tick(1); acc_done <= '0';
+        if bank(STATUS_REG)(STATUS_BIT_DONE) = '1' then err("W2: premature DONE"); end if;
+        wait_all("W2 drain", 30000);
+        if retired_writes /= 3 or write_packets < 4 then err("W2: fragment/descriptor accounting"); end if;
+        wait_done("W2", false);
+        measure_writes <= '0'; w_bp <= false;
+        verdict("W2", e0);
+
+        e0 := errors;
+        boot("W3 software reset with two writes");
+        hold_write <= true;
+        wr_req("W3", 512, 8); wr_req("W3", 640, 12);
+        apb_write(CMD_REG, x"00000000");
+        tick(30);
+        if acc_soft_reset_seen = '1' then err("W3: reset abandoned accepted writes"); end if;
+        hold_write <= false;
+        wait_all("W3 drain", 10000);
+        if acc_soft_reset_seen /= '1' then err("W3: missing reset"); end if;
+        start_run("W3 restart");
+        wr_req("W3 restart", 768, 4); wait_all("W3 restart", 4000);
+        verdict("W3", e0);
+      end if;
+    end if;
+
     if errors = 0 then
       report "TB PASSED: esp_acc_dma (scatter_gather = " & integer'image(SG) &
-        ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", split_issue = " & boolean'image(SPLIT_ISSUE) & ", read_depth = " & integer'image(READ_DEPTH) & ", axi_pipe = " & boolean'image(AXI_PIPE) & ", packet_llc = " & boolean'image(PACKET_LLC) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
+        ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", split_issue = " & boolean'image(SPLIT_ISSUE) & ", write_depth = " & integer'image(WRITE_DEPTH) & ", read_depth = " & integer'image(READ_DEPTH) & ", axi_pipe = " & boolean'image(AXI_PIPE) & ", packet_llc = " & boolean'image(PACKET_LLC) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
     else
       report "TB FAILED: esp_acc_dma, " & integer'image(errors) & " errors (scatter_gather = " &
-        integer'image(SG) & ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", split_issue = " & boolean'image(SPLIT_ISSUE) & ", read_depth = " & integer'image(READ_DEPTH) & ", axi_pipe = " & boolean'image(AXI_PIPE) & ", packet_llc = " & boolean'image(PACKET_LLC) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
+        integer'image(SG) & ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", split_issue = " & boolean'image(SPLIT_ISSUE) & ", write_depth = " & integer'image(WRITE_DEPTH) & ", read_depth = " & integer'image(READ_DEPTH) & ", axi_pipe = " & boolean'image(AXI_PIPE) & ", packet_llc = " & boolean'image(PACKET_LLC) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
     end if;
     done <= true;
     wait;

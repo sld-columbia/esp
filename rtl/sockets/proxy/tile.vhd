@@ -842,7 +842,8 @@ package tile is
       tlb_entries        : integer;
       disjoint_dma       : boolean := false;
       split_dma_issue    : boolean := false;
-      disjoint_read_depth : integer range 1 to 2 := 1);
+      disjoint_read_depth : integer range 1 to 2 := 1;
+      disjoint_write_depth : integer range 1 to 2 := 1);
     port (
       rst                           : in  std_ulogic;
       clk                           : in  std_ulogic;

@@ -63,7 +63,8 @@ entity esp_acc_dma is
     tlb_entries        : integer                              := 256;
     disjoint_dma       : boolean                              := false;
     split_dma_issue    : boolean                              := false;
-    disjoint_read_depth : integer range 1 to 2                := 1);
+    disjoint_read_depth : integer range 1 to 2                := 1;
+    disjoint_write_depth : integer range 1 to 2               := 1);
   port (
     rst           : in  std_ulogic;
     clk           : in  std_ulogic;
@@ -141,7 +142,7 @@ end esp_acc_dma;
 architecture rtl of esp_acc_dma is
 
 
-  -- One descriptor per direction for accelerators that opt into disjoint DMA.
+  -- Descriptor slots for accelerators that opt into disjoint DMA.
   -- The transmitter borrows the existing TLB for one fragment at a time.
   type dma_descriptor is record
     valid     : std_ulogic;
@@ -154,6 +155,9 @@ architecture rtl of esp_acc_dma is
   constant SPLIT_ISSUE_ENABLED : boolean := disjoint_dma and split_dma_issue;
   constant QUEUED_READS : boolean := disjoint_dma and disjoint_read_depth = 2;
   signal any_reads, read_space, read_eligible, capture_read, capture_write : std_ulogic;
+  constant QUEUED_WRITES : boolean := disjoint_dma and disjoint_write_depth = 2;
+  signal waiting_write : dma_descriptor;
+  signal write_space, final_write_beat : std_ulogic;
   signal fragment_units : unsigned(31 downto 0);
   signal slot_wire_id : dma_tran_id_type;
   signal queue_valid, queue_last, queue_rx_pop : std_ulogic;
@@ -527,7 +531,10 @@ begin  -- rtl
   accept_read <= rd_request and read_space when disjoint_mode = '1'
     and plain_requests = '1' and bankreg(CMD_REG)(CMD_BIT_START) = '1'
     and (pending_acc_done or acc_done) = '0' else '0';
-  accept_write <= wr_request and not write_desc.valid when disjoint_mode = '1'
+  final_write_beat <= write_retired when write_desc.remaining = 0 else '0';
+  write_space <= not waiting_write.valid or final_write_beat when QUEUED_WRITES else
+                 not write_desc.valid;
+  accept_write <= wr_request and write_space when disjoint_mode = '1'
     and plain_requests = '1' and bankreg(CMD_REG)(CMD_BIT_START) = '1'
     and (pending_acc_done or acc_done) = '0' else '0';
   rd_grant <= accept_read when disjoint_mode = '1' else legacy_rd_grant;
@@ -592,14 +599,13 @@ begin  -- rtl
                    write_issue = wi_translate else '0';
 
   write_context: process(clk, rst)
+    variable incoming : dma_descriptor;
   begin
     if rst = '0' then
       write_desc <= empty_descriptor;
+      waiting_write <= empty_descriptor;
       prefer_write <= '0';
     elsif rising_edge(clk) then
-      if accept_write = '1' then
-        write_desc <= ('1', unsigned(wr_index), unsigned(wr_length), wr_size);
-      end if;
       if capture_read = '1' then
         prefer_write <= '1';
       elsif capture_write = '1' then
@@ -607,7 +613,25 @@ begin  -- rtl
         write_desc.remaining <= write_desc.remaining - fragment_units;
         prefer_write <= '0';
       end if;
-      if write_retired = '1' and write_desc.remaining = 0 then write_desc.valid <= '0'; end if;
+      -- Only the last data handshake of the final fragment releases a slot.
+      -- The untagged write-data stream always belongs to the oldest descriptor.
+      if final_write_beat = '1' then
+        if QUEUED_WRITES then
+          write_desc <= waiting_write;
+          waiting_write.valid <= '0';
+        else
+          write_desc.valid <= '0';
+        end if;
+      end if;
+      if accept_write = '1' then
+        incoming := ('1', unsigned(wr_index), unsigned(wr_length), wr_size);
+        if QUEUED_WRITES and write_desc.valid = '1' and
+           (final_write_beat = '0' or waiting_write.valid = '1') then
+          waiting_write <= incoming;
+        else
+          write_desc <= incoming;
+        end if;
+      end if;
     end if;
   end process;
 

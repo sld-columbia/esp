@@ -8,11 +8,11 @@ module dma_axi_test_memory
     import esp_global_sv::*;
     import noc2aximst_pkg::*;
 #(parameter int multi_ot = 1, parameter int accept_two_reads = 0) (
-    input  logic clk, rst, req_push, rsp_pop,
+    input  logic clk, rst, req_push, rsp_pop, delay_b,
     input  logic [DMA_NOC_FLIT_SIZE-1:0] req_data,
     output logic req_full, rsp_empty,
     output logic [DMA_NOC_FLIT_SIZE-1:0] rsp_data,
-    output logic write_beat, two_reads
+    output logic write_beat, two_reads, two_writes, writes_drained
 );
     localparam int DEPTH = 8;
     logic [DMA_NOC_FLIT_SIZE-1:0] requests[DEPTH], replies[DEPTH];
@@ -67,7 +67,17 @@ module dma_axi_test_memory
     int unsigned pending_latency;
     wire ar_ready = !pending && (read_left == 0 || accept_two_reads != 0);
     assign two_reads = pending && read_left != 0;
-    wire aw_ready = write_left == 0 && !b_valid;
+    // During the write benchmark, allow two posted AWs and delay each B.
+    // AW IDs and response release cycles are kept in issue order, independently
+    // of WLAST. Other tests use the original one-burst, immediate-B target.
+    int unsigned cycle, aw_count, wlast_count, b_count;
+    int unsigned release_cycle[2];
+    logic [1:0] response_id[2];
+    wire aw_ready = write_left == 0 && aw_count - b_count < (delay_b ? 2 : 1);
+    assign b_valid = b_count != wlast_count && cycle >= release_cycle[b_count % 2];
+    assign b_id = response_id[b_count % 2];
+    assign two_writes = aw_count - b_count == 2;
+    assign writes_drained = aw_count == b_count;
     wire r_valid = read_left != 0 && latency == 0;
     wire w_ready = write_left != 0;
     assign write_beat = w_valid && w_ready;
@@ -104,7 +114,10 @@ module dma_axi_test_memory
             pending_latency <= 0;
             write_left <= 0;
             latency <= 0;
-            b_valid <= 0;
+            cycle <= 0;
+            aw_count <= 0;
+            wlast_count <= 0;
+            b_count <= 0;
             memory.delete();
         end else begin
             if (pending_latency != 0) pending_latency <= pending_latency - 1;
@@ -134,18 +147,23 @@ module dma_axi_test_memory
                     pending_latency <= 12;
                 end
             end
-            if (b_ready && b_valid) b_valid <= 0;
+            cycle <= cycle + 1;
+            if (b_ready && b_valid) b_count <= b_count + 1;
             if (aw_valid && aw_ready) begin
                 write_addr <= aw_addr;
                 write_left <= int'(aw_len) + 1;
-                b_id <= aw_id;
+                response_id[aw_count % 2] <= aw_id;
+                aw_count <= aw_count + 1;
             end else if (write_beat) begin
                 assert (w_strb == '1 && w_last == (write_left == 1))
                     else $fatal(1, "invalid write strobes or AXI burst boundary");
                 memory[write_addr] = w_data;
                 write_addr <= write_addr + 8;
                 write_left <= write_left - 1;
-                if (w_last) b_valid <= 1;
+                if (w_last) begin
+                    release_cycle[wlast_count % 2] <= cycle + (delay_b ? 48 : 0);
+                    wlast_count <= wlast_count + 1;
+                end
             end
         end
     end

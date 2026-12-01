@@ -21,7 +21,7 @@ entity dma_cache_test_memory is
     l2_full, l2_empty, llc_full, llc_empty : out std_ulogic;
     l2_rx, llc_rx : out dma_noc_flit_type;
     flush : in std_ulogic;
-    flushed : out std_ulogic
+    flushed, write_tail_consumed : out std_ulogic
   );
 end;
 
@@ -32,6 +32,7 @@ architecture test of dma_cache_test_memory is
   type coh_links is array (0 to 3) of coh_noc_flit_type;
   signal incoming, outgoing : coh_links;
   signal rx_push, rx_full : std_ulogic;
+  signal receiving_write : std_ulogic;
   signal tx_pop, tx_empty : std_ulogic;
   signal rx_in, tx_out : dma_noc_flit_type;
   signal l2_valid, l2_ready : std_ulogic;
@@ -58,6 +59,25 @@ begin
       end if;
     end if;
   end process;
+  -- The LLC DMA protocol posts writes. Observe when the LLC wrapper takes
+  -- the last flit from its request FIFO; memory visibility is checked by readback.
+  llc_write_stream: process(clk, rst)
+  begin
+    if rst = '0' then
+      receiving_write <= '0';
+    elsif rising_edge(clk) and tx_pop = '1' then
+      case get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & tx_out) is
+        when PREAMBLE_HEADER =>
+          if get_msg_type(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & tx_out) = REQ_DMA_WRITE then
+            receiving_write <= '1';
+          else receiving_write <= '0'; end if;
+        when PREAMBLE_TAIL => receiving_write <= '0';
+        when others => null;
+      end case;
+    end if;
+  end process;
+  write_tail_consumed <= receiving_write and tx_pop when
+    get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & tx_out) = PREAMBLE_TAIL else '0';
   dma_requests: entity work.fifo0 generic map (8, DMA_NOC_FLIT_SIZE)
     port map (clk, rst, tx_pop, llc_send, llc_tx, tx_empty, llc_full, tx_out);
   dma_replies: entity work.fifo0 generic map (8, DMA_NOC_FLIT_SIZE)

@@ -29,7 +29,7 @@ begin
       l2_send => '0', l2_pop => '0', llc_send => push, llc_pop => pull,
       l2_tx => (others => '0'), llc_tx => tx, l2_full => open, l2_empty => open,
       llc_full => full, llc_empty => empty, l2_rx => open, llc_rx => rx,
-      flush => '0', flushed => open);
+      flush => '0', flushed => open, write_tail_consumed => open);
 
   stimulus: process
     procedure put (flit : dma_noc_flit_type) is

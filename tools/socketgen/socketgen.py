@@ -2538,6 +2538,8 @@ def gen_noc_interface(acc, noc_width, template_dir, out_dir, is_axi):
                     ";\n")
             elif "-- <<disjoint_read_depth>>" in tline:
                 f.write("      disjoint_read_depth => " + str(acc.disjoint_read_depth) + ",\n")
+            elif "-- <<disjoint_write_depth>>" in tline:
+                f.write("      disjoint_write_depth => " + str(acc.disjoint_write_depth) + ",\n")
             elif "-- <<split_dma_issue>>" in tline:
                 f.write("      split_dma_issue    => " + str(acc.split_dma_issue).lower() + ",\n")
             elif "-- <<disjoint_dma>>" in tline:
@@ -2986,6 +2988,9 @@ for acc in accelerators:
         accd.disjoint_read_depth = int(xmlacc.get('disjoint_read_depth', '1'))
         if accd.disjoint_read_depth not in (1, 2):
             raise ValueError("disjoint_read_depth must be 1 or 2 for " + acc)
+        accd.disjoint_write_depth = int(xmlacc.get('disjoint_write_depth', '1'))
+        if accd.disjoint_write_depth not in (1, 2):
+            raise ValueError("disjoint_write_depth must be 1 or 2 for " + acc)
         accd.split_dma_issue = xmlacc.get('split_dma_issue', '0') in ('1', 'true', 'yes')
 
         if "hls_tool" in xmlacc.attrib:

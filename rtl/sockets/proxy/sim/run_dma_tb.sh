@@ -41,7 +41,7 @@ run_case() {
   fi
   if [[ "$packet" == true ]]; then log="dma_tb_routing_coh${coh}.log"; fi
   if [[ "$pipe" == true ]]; then log="dma_tb_sg${sg}_pipelined_axi${proxy}.log"; fi
-  vsim -c -quiet -t 1ps -gAXI_PIPE="$pipe" -gPACKET_LLC="$packet" "${sim_opts[@]}" -gREAD_DEPTH="${DISJOINT_READ_DEPTH:-1}" -gSPLIT_ISSUE="${SPLIT_DMA_ISSUE:-false}" -gSG="$sg" -gDISJOINT="$mode" -gAXI_OT="$proxy" -gCOH_MODE="$coh" -gPRIVATE_L2="$private" "${tops[@]}" -do "run -all; quit -f" | tee "$log"
+  vsim -c -quiet -t 1ps -gAXI_PIPE="$pipe" -gPACKET_LLC="$packet" "${sim_opts[@]}" -gWRITE_DEPTH="${DISJOINT_WRITE_DEPTH:-1}" -gREAD_DEPTH="${DISJOINT_READ_DEPTH:-1}" -gSPLIT_ISSUE="${SPLIT_DMA_ISSUE:-false}" -gSG="$sg" -gDISJOINT="$mode" -gAXI_OT="$proxy" -gCOH_MODE="$coh" -gPRIVATE_L2="$private" "${tops[@]}" -do "run -all; quit -f" | tee "$log"
   grep -q "TB PASSED" "$log"
 }
 for sg in 1 0; do
