@@ -71,7 +71,40 @@ Estimated setup slack at 10 ns went from +5.492 ns to +5.349 ns. The fixture exp
 
 With the LLC enabled at depth one, the current socket uses 7,493 slice LUTs and 4,926 registers with disjoint DMA off, and 8,006 LUTs and 5,069 registers with it on. The increment is 513 LUTs (6.8%) and 143 registers (2.9%). Both runs used zero BRAM and DSPs. Estimated setup slack was +5.991 ns and +6.023 ns respectively. The synthesis top includes the socket and its TLB. The private-L2 bridge and the memory tile sit outside this measurement.
 
-## Stages 2 and 3
+## Recoverable implementations and comparison protocol
+
+Use one cumulative feature branch per implementation step. Cut each branch from the preceding accepted checkpoint. Give every accepted RTL revision an annotated tag. Keep tags at their original commits and pin dependent repositories through their ESP gitlinks. Use a separate commit for measurements so a report edit does not change the hardware reference. The stage 1 checkpoint includes its report, and its RTL matches `8cd731442`.
+
+| Existing checkpoint | ESP revision | Capability |
+| --- | --- | --- |
+| `2026.2.0` | `927ae88a5` | Public release baseline |
+| `native-dma/base-dev` | `e742c5e24` | Development base used for the port |
+| `native-dma/read-only` | `5f99c82e7` | Collaborator's port, including two outstanding noncoherent reads with scatter-gather at depth two |
+| `native-dma/duplex-none` | `e672028b1` | One disjoint read and one write on the uncached path |
+| `native-dma/duplex-mesi` | `3b2ffd1da` | One read and one write across the four runtime modes with MESI |
+| `native-dma/stage1` | `4f64639c9` | Verified stage 1 with MESI and Spandex, pinning companion `0eb176cc9` |
+
+The local recovery kit is in the sibling directory `esp-native-dma-checkpoints/stage1`. It contains Git bundles for ESP, both cache repositories and the Stratus headers, a full-SHA checkpoint manifest, generated simulation inputs and the Spandex RTL used in validation, logs and the two socket area report pairs. Run its `restore.sh <tag> <new-directory>` to recover a version with the matching cache sources. Run its `replay.sh` to rebuild the native regressions from that checkout. Each run gets its own output directory. For development, create a branch at the selected tag. For the next step this could be `git switch -c feature/native-dma-queued-reads native-dma/stage1`.
+
+### Isolating each hardware change
+
+| Proposed checkpoint | New behavior | Controlled comparison |
+| --- | --- | --- |
+| Stage 2a | Queue multiple **disjoint reads** across the supported modes. Keep one write slot. | Read depth 1 versus Q on the same revision, with write depth 1. Compare against the existing read-only port on its supported paths as a separate historical result. |
+| Stage 2b | Add **disjoint write** queueing and per-path completion tracking. | Synthesize and run (read, write) depths (1,1), (Q,1), (1,Q), and (Q,Q). Record accepted descriptors, in-flight downstream requests and observed completions separately. Report the effective depth on paths that serialize downstream. |
+| Stage 3a | Establish correct ordering for intersecting physical ranges using conservative serialization and the appropriate completion or read-capture event. | Run the disjoint corpus on both stages. Run dependent traces on implementations that support their ordering contract. Check RAW, WAR, WAW, scatter-gather aliases and partial writes. |
+| Stage 3b | Allow independent work past a pending dependency using physical-range tracking. | At equal queue depths and completion semantics, compare conservative ordering and range tracking on identical disjoint, partial-overlap and full-overlap traces. |
+
+Q is a chosen synthesis depth, initially 2. Compile-time controls allow individual queues or hazard logic to be removed for the area comparison. Check the synthesized structure and record the feature-off result on each revision. Also compare that result against the predecessor to expose any cost introduced by shared control logic. Use a separate prerequisite commit for changes such as cache fixes or tool compatibility, and use the same prerequisite on both sides of a paired experiment. Where an earlier checkpoint lacks a cache interface or workload contract, mark the cell unavailable. A compatibility backport gets its own revision and result row.
+
+### Recording a comparable run
+
+- **Freeze the experiment separately from the RTL.** Record the DUT and submodule SHAs, harness SHA, accelerator and software versions, workload, generated configuration, build commands, tool versions, target part, requested clock, timing constraints, seeds and implementation directives. Use one version of the driver, scoreboard and measurement window for an entire comparison. If a port changed, version a thin adapter and compile the DUT from the selected checkout. Historical testbench pass counts establish functionality for a checkpoint. Throughput comparisons need the same workload and instrumentation across checkpoints.
+- **Hold the platform fixed within a pair.** Match the cache hierarchy, runtime coherence mode, DMA and NoC widths, memory-proxy setting, addresses, addressing mode, transfer sizes, stalls and memory mapping. Sweep balanced reads and writes on independent targets first, then shared-target contention, directional imbalance, short transfers and backpressure. Keep Bambu–SODA as a separate application-level comparison once the native hardware is accepted.
+- **Measure time and hardware at consistent boundaries.** Report verified end-to-end cycles, useful bytes per cycle by direction, simultaneous handshakes, stalls and peak in-flight counts. For the balanced workload also report the fraction of the isolated read/write overlap opportunity recovered. Compare LUTs, FFs, BRAM and DSPs at socket scope and at integrated accelerator and memory tile scope, including private-L2 and LLC changes. A common SoC top captures total system cost. Report synthesis estimates separately from routed utilization and timing. Compare absolute values, adjacent-stage deltas and cumulative deltas from a named baseline.
+- **Archive each accepted checkpoint.** Keep the tag, source bundles for local-only commits, manifest, generated inputs, raw measurements and checksums together. Copy accepted archives to a second storage location for machine-loss recovery. Restore into a clean checkout and run the applicable regression before using the point in the comparison. Record the variant settings and paths to raw logs/reports with each result row. Existing stage 1 area figures are out-of-context socket-plus-TLB estimates. The campaign still needs integrated area, routed timing and application measurements.
+
+### Ordering and completion requirements
 
 | Stage | Contract and implementation | Evidence to collect before moving on |
 | --- | --- | --- |
