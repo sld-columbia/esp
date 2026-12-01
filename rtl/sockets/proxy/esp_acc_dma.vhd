@@ -61,7 +61,8 @@ entity esp_acc_dma is
     scatter_gather     : integer range 0 to 1                 := 1;
     has_l2             : integer range 0 to 1                 := 1;
     tlb_entries        : integer                              := 256;
-    disjoint_dma       : boolean                              := false);
+    disjoint_dma       : boolean                              := false;
+    split_dma_issue    : boolean                              := false);
   port (
     rst           : in  std_ulogic;
     clk           : in  std_ulogic;
@@ -149,6 +150,12 @@ architecture rtl of esp_acc_dma is
   end record;
   constant empty_descriptor : dma_descriptor :=
     ('0', (others => '0'), (others => '0'), (others => '0'));
+  constant SPLIT_ISSUE_ENABLED : boolean := disjoint_dma and split_dma_issue;
+  type read_issue_state is (ri_idle, ri_translate, ri_header, ri_address, ri_length, ri_private);
+  type write_issue_state is (wi_idle, wi_translate, wi_header, wi_address, wi_length, wi_private, wi_data);
+  signal read_issue, next_read_issue : read_issue_state;
+  signal write_issue, next_write_issue : write_issue_state;
+  signal release_translation : std_ulogic;
   type disjoint_reply_state is (no_reply, expect_header, deliver_data);
   signal read_desc, write_desc : dma_descriptor;
   signal read_tag : std_logic_vector(DMA_ACC_TAG_WIDTH - 1 downto 0);
@@ -593,11 +600,11 @@ begin  -- rtl
         else
           fragment_units := shift_right(unsigned(dma_length), 2);
         end if;
-        if dma_state = rd_handshake then
+        if dma_state = rd_handshake or read_issue = ri_translate then
           read_desc.index <= read_desc.index + fragment_units;
           read_desc.remaining <= read_desc.remaining - fragment_units;
           prefer_write <= '1';
-        elsif dma_state = wr_handshake then
+        elsif dma_state = wr_handshake or write_issue = wi_translate then
           write_desc.index <= write_desc.index + fragment_units;
           write_desc.remaining <= write_desc.remaining - fragment_units;
           prefer_write <= '0';
@@ -1000,7 +1007,9 @@ begin  -- rtl
         source_r <= 0;
         if sample_wr = '1' then
           size_r <= write_desc.size;
-        else
+        elsif not SPLIT_ISSUE_ENABLED then
+          -- Split reads use read_desc.size on return. A translating read
+          -- must preserve the byte order of a write packet still in flight.
           size_r <= read_desc.size;
         end if;
       elsif sample_rd = '1' then
@@ -1081,7 +1090,8 @@ begin  -- rtl
                           rd_source, tlb_req_ready, read_size_fifo, disjoint_mode, disjoint_busy,
                           issue_read, issue_write, prefer_write, read_reply, read_desc, read_tag,
                           acc_tag_from_tlb, acc_req_last_from_tlb, llc_read,
-                          buffered_pop, buffered_valid, buffered_data)
+                          buffered_pop, buffered_valid, buffered_data, read_issue, write_issue, release_translation)
+    variable want_read, want_write : boolean;
     variable reply_flit : dma_noc_flit_type;
     variable payload_data : dma_noc_flit_type;
     variable preamble : noc_preamble_type;
@@ -1096,6 +1106,8 @@ begin  -- rtl
   begin  -- process dma_roundtrip
 
     dma_next <= dma_state;
+    next_read_issue <= read_issue;
+    next_write_issue <= write_issue;
     sample_flits <= '0';
     increment_burst_count <= '0';
     clear_burst_count <= '0';
@@ -1272,7 +1284,125 @@ begin  -- rtl
         -- 5) If there is a write request, initiate a write. The disjoint
         --    scheduler alternates directions when both have a fragment ready.
         -- Priority 1: dispatch pending fragments from TLB (scatter-gather)
-        if dma_tran_start = '1' and scatter_gather /= 0 then
+        if SPLIT_ISSUE_ENABLED and disjoint_busy = '1' then
+          -- Only one direction owns the translator. Once its result is in the
+          -- packet registers, the other direction can translate even if the
+          -- outgoing FIFO or the current packet's data producer is stalled.
+          dma_tran_header_sent <= release_translation;
+          dma_tran_done <= release_translation;
+          want_read := issue_read = '1' and read_issue = ri_idle;
+          want_write := issue_write = '1' and write_issue = wi_idle;
+          if read_issue /= ri_translate and write_issue /= wi_translate and tlb_req_ready = '1' then
+            if want_read and (not want_write or prefer_write = '0') then
+              sample_rd <= '1';
+              rd_handshaken_n <= '1';
+              next_read_issue <= ri_translate;
+            elsif want_write then
+              sample_wr <= '1';
+              wr_handshaken_n <= '1';
+              next_write_issue <= wi_translate;
+            end if;
+          end if;
+
+          -- The packet registers and output belong to one direction through
+          -- its final flit. A translation result can wait in the TLB.
+          if read_issue /= ri_idle or write_issue /= wi_idle then
+            burst <= '1';
+          end if;
+          case read_issue is
+            when ri_idle => null;
+            when ri_translate =>
+              rd_handshaken_n <= '1';
+              if dma_tran_start = '1' and write_issue = wi_idle then
+                sample_flits <= '1';
+                rd_handshaken_n <= '0';
+                if coherence = ACC_COH_FULL then
+                  next_read_issue <= ri_private;
+                else
+                  next_read_issue <= ri_header;
+                end if;
+              end if;
+            when ri_header | ri_address | ri_length =>
+              if dma_snd_full_int = '0' then
+                dma_snd_wrreq_int <= '1';
+                if read_issue = ri_header then
+                  dma_snd_data_in_int <= header_r;
+                  next_read_issue <= ri_address;
+                elsif read_issue = ri_address then
+                  dma_snd_data_in_int <= payload_address_r;
+                  next_read_issue <= ri_length;
+                else
+                  dma_snd_data_in_int <= payload_length_r;
+                  read_sent <= '1';
+                  next_read_issue <= ri_idle;
+                end if;
+              end if;
+            when ri_private =>
+              coherent_dma_read <= '1';
+              if coherent_dma_ready = '1' then
+                read_sent <= '1';
+                next_read_issue <= ri_idle;
+              end if;
+          end case;
+
+          case write_issue is
+            when wi_idle => null;
+            when wi_translate =>
+              wr_handshaken_n <= '1';
+              if dma_tran_start = '1' and read_issue = ri_idle then
+                sample_flits <= '1';
+                wr_handshaken_n <= '0';
+                if coherence = ACC_COH_FULL then
+                  next_write_issue <= wi_private;
+                else
+                  next_write_issue <= wi_header;
+                end if;
+              end if;
+            when wi_header | wi_address | wi_length =>
+              if dma_snd_full_int = '0' then
+                dma_snd_wrreq_int <= '1';
+                if write_issue = wi_header then
+                  dma_snd_data_in_int <= header_r;
+                  next_write_issue <= wi_address;
+                elsif write_issue = wi_address then
+                  dma_snd_data_in_int <= payload_address_r;
+                  if llc_read = '1' then
+                    next_write_issue <= wi_data;
+                  else
+                    next_write_issue <= wi_length;
+                  end if;
+                else
+                  dma_snd_data_in_int <= payload_length_r;
+                  dma_snd_data_in_int(DMA_NOC_FLIT_SIZE - 1 downto DMA_NOC_WIDTH) <= PREAMBLE_BODY;
+                  next_write_issue <= wi_data;
+                end if;
+              end if;
+            when wi_private =>
+              coherent_dma_write <= '1';
+              if coherent_dma_ready = '1' then
+                next_write_issue <= wi_data;
+              end if;
+            when wi_data =>
+              dma_snd_delay <= dma_snd_full_int;
+              if dma_snd_full_int = '0' then
+                write_burst <= '1';
+                bufdout_ready <= '1';
+                if bufdout_valid = '1' then
+                  dma_snd_wrreq_int <= '1';
+                  dma_snd_data_in_int <= payload_data;
+                  if burst_count = len then
+                    dma_snd_data_in_int(DMA_NOC_FLIT_SIZE - 1 downto DMA_NOC_WIDTH) <= PREAMBLE_TAIL;
+                    clear_burst_count <= '1';
+                    write_retired <= '1';
+                    next_write_issue <= wi_idle;
+                  else
+                    dma_snd_data_in_int(DMA_NOC_FLIT_SIZE - 1 downto DMA_NOC_WIDTH) <= PREAMBLE_BODY;
+                    increment_burst_count <= '1';
+                  end if;
+                end if;
+              end if;
+          end case;
+        elsif dma_tran_start = '1' and scatter_gather /= 0 then
           -- Stall if too many outstanding reads
           if pending_dma_read = '1' and ot_read_count >= MAX_DMA_READS then
             null;  -- stall: wait for a read completion
@@ -1838,6 +1968,9 @@ begin  -- rtl
   begin  -- process
     if rst = '0' then                   -- asynchronous reset (active low)
       dma_state <= idle;
+      read_issue <= ri_idle;
+      write_issue <= wi_idle;
+      release_translation <= '0';
       irq_state <= idle;
       skip_wait_p2p_req <= '0';
       rcv_p2p_length <= (others => '0');
@@ -1855,6 +1988,13 @@ begin  -- rtl
       rob_tran_id <= (others => '0');
     elsif clk'event and clk = '1' then  -- rising clock edge
       dma_state <= dma_next;
+      read_issue <= next_read_issue;
+      write_issue <= next_write_issue;
+      -- The scatter/gather TLB consumes the acknowledgement in its header
+      -- wait state. The saved ID and packet are already stable on this edge.
+      if SPLIT_ISSUE_ENABLED and scatter_gather /= 0 then
+        release_translation <= sample_flits and disjoint_busy;
+      end if;
       irq_state <= irq_next;
       rd_handshaken <= rd_handshaken_n;
       wr_handshaken <= wr_handshaken_n;

@@ -840,7 +840,8 @@ package tile is
       scatter_gather     : integer range 0 to 1;
       has_l2             : integer range 0 to 1;
       tlb_entries        : integer;
-      disjoint_dma       : boolean := false);
+      disjoint_dma       : boolean := false;
+      split_dma_issue    : boolean := false);
     port (
       rst                           : in  std_ulogic;
       clk                           : in  std_ulogic;

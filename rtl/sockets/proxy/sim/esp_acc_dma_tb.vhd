@@ -59,6 +59,7 @@ entity esp_acc_dma_tb is
   generic (
     SG : integer range 0 to 1 := 1;
     DISJOINT : boolean := false;
+    SPLIT_ISSUE : boolean := false;
     COH_MODE : natural range ACC_COH_NONE to ACC_COH_FULL := ACC_COH_NONE;
     PRIVATE_L2 : boolean := true;
     -- -1 uses the directed packet model. 0/1 selects the real AXI proxy
@@ -265,6 +266,7 @@ begin
   dut : entity work.esp_acc_dma
     generic map (
       disjoint_dma   => DISJOINT,
+      split_dma_issue => SPLIT_ISSUE,
       tech           => virtex7,
       mem_num        => 1 + boolean'pos(AXI_OT < 0),
       mem_info       => TB_MEM_INFO,
@@ -721,6 +723,7 @@ begin
   -----------------------------------------------------------------------------
   stim : process
     variable e0 : integer;
+    variable started : time;
     variable n  : integer;
 
     procedure tick (cycles : natural) is
@@ -919,7 +922,7 @@ begin
     end issue_pair;
 
     -- Wait until every expected beat has moved
-    procedure wait_all (name : string; timeout : natural) is
+    procedure wait_all (name : string; timeout : natural; settle : natural := 20) is
       variable k : integer := 0;
     begin
       loop
@@ -932,7 +935,7 @@ begin
           exit;
         end if;
       end loop;
-      tick(20);
+      tick(settle);
     end wait_all;
 
     procedure verdict (name : string; e_before : integer) is
@@ -1156,13 +1159,16 @@ begin
     check_memory <= true;
     m_latency <= 24;
     tick(1);
+    started := now;
     if DISJOINT then
       issue_pair(0, 64, 512, 64);
     else
       rd_req("D1", 0, 64, 3);
       wr_req("D1", 512, 64);
     end if;
-    wait_all("D1", 3000);
+    wait_all("D1", 3000, 0);
+    report "D1 paired transfer cycles = " & integer'image((now - started) / (10 ns));
+    tick(20);
     if DISJOINT and not VIA_L2 and AXI_OT /= 0 and overlap_cycles = 0 then
       err("D1: serialized payloads");
     elsif not DISJOINT and overlap_cycles /= 0 then
@@ -1389,14 +1395,51 @@ begin
       if exp_rd = 0 or w_flits_rx >= 600 then err("D5: read waited for the entire write descriptor"); end if;
       wait_all("D5", 5000);
       verdict("D5", e0);
+
+      e0 := errors;
+      boot("D6 read translation behind a stalled write packet");
+      wr_req("D6", 512, 64);
+      for i in 0 to 300 loop
+        tick(1);
+        exit when w_flits_rx > 0;
+      end loop;
+      if w_flits_rx = 0 then err("D6: write did not start"); end if;
+      hold_write <= true;
+      rd_req("D6", 16, 8, 6);
+      tick(30);
+      if exp_rd /= 0 then err("D6: read overtook an open write packet"); end if;
+      hold_write <= false;
+      for i in 0 to 300 loop
+        tick(1);
+        exit when dma_snd_wrreq = '1' and
+          get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_snd_data_in) = PREAMBLE_TAIL;
+        if i = 300 then err("D6: missing write tail"); end if;
+      end loop;
+      started := now;
+      for i in 1 to 100 loop
+        tick(1);
+        if dma_snd_wrreq = '1' then
+          if get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_snd_data_in) /= PREAMBLE_HEADER or
+             get_msg_type(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_snd_data_in) /= DMA_TO_DEV then
+            err("D6: expected read header after write tail");
+          end if;
+          exit;
+        end if;
+        if i = 100 then err("D6: missing read header"); end if;
+      end loop;
+      n := (now - started) / (10 ns);
+      report "D6 write tail to read header cycles = " & integer'image(n);
+      if SPLIT_ISSUE and n > 2 then err("D6: next translation was not ready"); end if;
+      wait_all("D6", 1000);
+      verdict("D6", e0);
     end if;
 
     if errors = 0 then
       report "TB PASSED: esp_acc_dma (scatter_gather = " & integer'image(SG) &
-        ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
+        ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", split_issue = " & boolean'image(SPLIT_ISSUE) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
     else
       report "TB FAILED: esp_acc_dma, " & integer'image(errors) & " errors (scatter_gather = " &
-        integer'image(SG) & ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
+        integer'image(SG) & ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", split_issue = " & boolean'image(SPLIT_ISSUE) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
     end if;
     done <= true;
     wait;

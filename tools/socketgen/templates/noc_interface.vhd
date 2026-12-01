@@ -353,6 +353,7 @@ begin
   -- DMA controller for NoC
   esp_acc_dma_1 : esp_acc_dma
     generic map (
+      -- <<split_dma_issue>>
       -- <<disjoint_dma>>
       tech               => tech,
       mem_num            => mem_num,

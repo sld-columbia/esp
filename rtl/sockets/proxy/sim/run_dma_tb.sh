@@ -39,7 +39,7 @@ run_case() {
     tops+=(work.glbl)
     sim_opts+=(-voptargs=-O0)
   fi
-  vsim -c -quiet -t 1ps "${sim_opts[@]}" -gSG="$sg" -gDISJOINT="$mode" -gAXI_OT="$proxy" -gCOH_MODE="$coh" -gPRIVATE_L2="$private" "${tops[@]}" -do "run -all; quit -f" | tee "$log"
+  vsim -c -quiet -t 1ps "${sim_opts[@]}" -gSPLIT_ISSUE="${SPLIT_DMA_ISSUE:-false}" -gSG="$sg" -gDISJOINT="$mode" -gAXI_OT="$proxy" -gCOH_MODE="$coh" -gPRIVATE_L2="$private" "${tops[@]}" -do "run -all; quit -f" | tee "$log"
   grep -q "TB PASSED" "$log"
 }
 for sg in 1 0; do
