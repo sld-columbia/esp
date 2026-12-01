@@ -101,6 +101,46 @@ The VC707 socket-plus-TLB synthesis uses Vivado 2023.2, read depth one, scatter-
 
 Every row used zero BRAM and DSPs. These are pre-placement estimates at socket scope. The targeted handoff improves in both addressing modes. The balanced transfer shows smaller gains that depend on the downstream endpoint, including a one-cycle regression on MESI full/direct. Leave split issue selectable for the queued-read comparison. Hold its setting fixed when varying queue depth.
 
+## Stage 2a. Two disjoint reads alongside one write
+
+The checkpoint `native-dma/stage2a` uses RTL commit `0ac4a40eb`. Set `disjoint_dma="1" disjoint_read_depth="2"` on the accelerator XML element and regenerate its socket. The depth defaults to one. Either setting works with shared or split issue. `CFG_DMA_MAX_READS` independently controls the older socket path. The accelerator must guarantee disjoint physical ranges for concurrent operations.
+
+The socket can issue two reads before either reply finishes and deliver their data to the accelerator in descriptor order. Each read slot reserves storage for one complete fragment of up to 256 flits. Only the final fragment of a descriptor may overlap its successor. Uncached replies carry the slot ID. LLC and recall replies carry the origin coordinates, with FIFO ordering for replies from one LLC. The private L2 accepts one command behind its active read and returns each untagged stream in order. Write credit still returns at final write injection or private-store acceptance.
+
+The regression recorded 584 passing testbench runs in 24 configurations covering both read depths, both issue controllers, both legacy depths, direct and scatter-gather addressing, and the no-cache, MESI and Spandex fixtures. The latter two exercised none, LLC, recall, full with a private L2 and the full-without-L2 fallback. Directed cases include reversed tagged replies, reversed untagged replies from two modeled LLC origins, a stalled read sink with a full fragment, forward write progress, same-edge read retirement and slot reuse, early DONE, and software reset with two live reads followed by restart. A separate 73 runs used the preceding split-issue RTL. All 38 matched depth-one workload configurations reproduced the predecessor's measured cycles.
+
+The Q1 workload sends eight independent 16-beat reads and one independent eight-beat write on a 64-bit socket. The table fixes split issue, scatter-gather, and legacy read depth one. Cycles cover request submission through observed completion of all nine transfers. Each depth-two result reached two issued reads at the socket's memory-packet or private-L2 command interface. Only the AXI measurement separately counts accepted bursts at the memory endpoint between AR and RLAST.
+
+| Endpoint | One read, cycles | Two reads, cycles |
+| --- | ---: | ---: |
+| Uncached multi-outstanding AXI, target accepts two bursts | 328 | 189 |
+| Uncached multi-outstanding AXI, target accepts one burst | 328 | 245 |
+| MESI LLC or recall | 764 | 686 |
+| MESI full, private L2 | 1,413 | 1,415 |
+| Spandex LLC or recall | 971 | 881 |
+| Spandex full, private L2 | 1,884 | 1,839 |
+
+The first row reduces elapsed cycles by 42.4% (1.74× speedup). The simulator observed two uncompleted AXI bursts. Accelerator-ready cycles spent waiting for read data fell from 192 to 60. An enabled queue also incurred a two-cycle regression on MESI full in this trace. These results measure the specified RTL workload. Application speedup and board timing require separate measurements.
+
+Vivado 2023.2 synthesized both depths for VC707 at 10 ns. The socket includes its TLB. The separate bridge measurements expose the private L2 interface and black-box its unchanged cache core. All four pairs used zero DSPs.
+
+| Scope | LUTs, 1 → 2 | Registers, 1 → 2 | BRAM tiles, 1 → 2 | Pre-placement WNS in ns, 1 → 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Socket, LLC disabled | 7,537 → 7,935 | 5,065 → 5,242 | 0 → 1 | +6.029 → +4.849 |
+| Socket, LLC enabled | 8,047 → 8,414 | 5,076 → 5,257 | 0 → 1 | +6.029 → +4.528 |
+| MESI private L2 bridge | 774 → 878 | 717 → 782 | 0 → 0 | +7.207 → +6.617 |
+| Spandex private L2 bridge | 999 → 1,037 | 1,018 → 1,083 | 0 → 0 | +7.265 → +6.625 |
+
+### Ordinary arbitration and a P2P producer waiting for its consumer
+
+With a write held pending and 24 consecutive disjoint reads offered, all 24 read headers preceded the write on both the historical read-only checkpoint and the current fallback path. With disjoint DMA enabled, exactly one read header preceded the write at either read depth and with either issue controller. The preference changes when the socket captures a fragment. Packet size and downstream backpressure still affect elapsed time.
+
+Dynamic P2P writes take the legacy sequencer even with split issue enabled. An accepted producer write can park that sequencer in `wait_req_p2p`. In five uncached configurations, a continuously asserted ordinary memory read received no grant during all 128 cycles the consumer was absent, although NoC6 was ready throughout. Neither outgoing FIFO received a flit during the wait. Supplying the consumer request released the sequencer and both eight-beat payloads passed their scoreboards. The producer response uses the opposite outgoing queue from ordinary memory requests. The FIFO mapping reverses in LLC and recall. The evidence is a socket-level simulation of dynamic P2P in uncached mode.
+
+An independently recoverable P2P change can retain the producer descriptor and peer request state on the write side, including multicast destinations and remaining consumer length. The memory-read issuer must remain available while the consumer is absent. Acquire resources shared with the read issuer only when there is a packet ready to start, and preserve ownership of an open packet through its tail. Use the same stimulus with the consumer withheld until the ordinary read completes to verify the fix.
+
+The sibling recovery kit `esp-native-dma-checkpoints/stage2a` contains the tagged sources, replay inputs, arbitration and P2P traces, raw Vivado reports and paired measurements in `cycles.csv` and `area.csv`.
+
 ## Recoverable implementations and comparison protocol
 
 Use one cumulative feature branch per implementation step. Cut each branch from the preceding accepted checkpoint. Give every accepted RTL revision an annotated tag. Keep tags at their original commits and pin dependent repositories through their ESP gitlinks. Use a separate commit for measurements so a report edit does not change the hardware reference. The stage 1 checkpoint includes its report, and its RTL matches `8cd731442`.
@@ -114,14 +154,15 @@ Use one cumulative feature branch per implementation step. Cut each branch from 
 | `native-dma/duplex-mesi` | `3b2ffd1da` | One read and one write across the four runtime modes with MESI |
 | `native-dma/stage1` | `4f64639c9` | Verified stage 1 with MESI and Spandex, pinning companion `0eb176cc9` |
 | `native-dma/split-issue` | RTL `c4256cf3a` | Independent read and write issue FSMs, one disjoint descriptor per direction |
+| `native-dma/stage2a` | RTL `0ac4a40eb` | Two disjoint reads and one write, ordered delivery across the supported coherence modes |
 
-The local recovery kit is in the sibling directory `esp-native-dma-checkpoints/stage1`. It contains Git bundles for ESP, both cache repositories and the Stratus headers, a full-SHA checkpoint manifest, generated simulation inputs and the Spandex RTL used in validation, logs and the two socket area report pairs. Run its `restore.sh <tag> <new-directory>` to recover a version with the matching cache sources. Run its `replay.sh` to rebuild the native regressions from that checkout. Each run gets its own output directory. The split checkpoint has its own offline kit in `esp-native-dma-checkpoints/split-issue`, with both tagged source trees, the matched test harness, the raw reports and the paired measurements. Branch queued-read work from `native-dma/split-issue` so either issue controller remains selectable.
+The local recovery kit is in the sibling directory `esp-native-dma-checkpoints/stage1`. It contains Git bundles for ESP, both cache repositories and the Stratus headers, a full-SHA checkpoint manifest, generated simulation inputs and the Spandex RTL used in validation, logs and the two socket area report pairs. Run its `restore.sh <tag> <new-directory>` to recover a version with the matching cache sources. Run its `replay.sh` to rebuild the native regressions from that checkout. Each run gets its own output directory. The split checkpoint has its own offline kit in `esp-native-dma-checkpoints/split-issue`, with both tagged source trees, the matched test harness, the raw reports and the paired measurements. The queued-read branch starts at `native-dma/split-issue` and retains both issue controllers.
 
 ### Isolating each hardware change
 
-| Proposed checkpoint | New behavior | Controlled comparison |
+| Checkpoint | New behavior | Controlled comparison |
 | --- | --- | --- |
-| Stage 2a | Queue multiple **disjoint reads** across the supported modes. Keep one write slot. | Read depth 1 versus Q on the same revision, with write depth 1. Compare against the existing read-only port on its supported paths as a separate historical result. |
+| Stage 2a (verified) | Two disjoint reads and one write across the supported modes. | Read depths 1 and 2 on the same revision, with write depth 1. Historical control uses the preceding fixed-depth split-issue checkpoint. |
 | Stage 2b | Add **disjoint write** queueing and per-path completion tracking. | Synthesize and run (read, write) depths (1,1), (Q,1), (1,Q), and (Q,Q). Record accepted descriptors, in-flight downstream requests and observed completions separately. Report the effective depth on paths that serialize downstream. |
 | Stage 3a | Establish correct ordering for intersecting physical ranges using conservative serialization and the appropriate completion or read-capture event. | Run the disjoint corpus on both stages. Run dependent traces on implementations that support their ordering contract. Check RAW, WAR, WAW, scatter-gather aliases and partial writes. |
 | Stage 3b | Allow independent work past a pending dependency using physical-range tracking. | At equal queue depths and completion semantics, compare conservative ordering and range tracking on identical disjoint, partial-overlap and full-overlap traces. |
