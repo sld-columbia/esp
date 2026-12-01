@@ -60,6 +60,8 @@ entity esp_acc_dma_tb is
     SG : integer range 0 to 1 := 1;
     DISJOINT : boolean := false;
     SPLIT_ISSUE : boolean := false;
+    PEER_TEST : boolean := false;
+    INDEPENDENT_PRODUCER : boolean := true;
     WRITE_DEPTH : integer range 1 to 2 := 1;
     READ_DEPTH : integer range 1 to 2 := 1;
     PACKET_LLC : boolean := false;
@@ -263,6 +265,16 @@ architecture tb of esp_acc_dma_tb is
   signal llc_write_tail : std_ulogic;
   signal axi_write_beat, axi_full, model_full : std_logic;
 
+  constant PEER_ON_PLAIN : boolean := PEER_TEST and COH_MODE /= ACC_COH_NONE and not VIA_L2;
+  constant PEER_ON_LLC : boolean := PEER_TEST and not PEER_ON_PLAIN;
+  signal peer_empty : std_ulogic := '1';
+  signal peer_full, peer_pop, peer_push : std_ulogic := '0';
+  signal peer_input, peer_output, cache_reply : dma_noc_flit_type := (others => '0');
+  signal memory_plain_send, memory_plain_pop, memory_llc_send, memory_llc_pop : std_ulogic;
+  signal peer_beats, peer_headers, peer_tails : natural := 0;
+  signal peer_word_offset : natural := 0;
+  signal multicast_check : boolean := false;
+
   -- The accelerator model is idle between a software reset and the next start
   signal acc_soft_reset_seen : std_ulogic := '0';
 
@@ -276,6 +288,7 @@ begin
 
   dut : entity work.esp_acc_dma
     generic map (
+      independent_p2p_write => INDEPENDENT_PRODUCER,
       disjoint_dma   => DISJOINT,
       split_dma_issue => SPLIT_ISSUE,
       disjoint_read_depth => READ_DEPTH,
@@ -358,28 +371,71 @@ begin
   -----------------------------------------------------------------------------
   use_l2 <= COH_MODE /= ACC_COH_NONE and PRIVATE_L2 and
             unsigned(bank(COHERENCE_REG)(1 downto 0)) = ACC_COH_FULL;
-  socket_rx <= l2_rx when use_l2 else dma_rcv_data_out;
-  socket_empty <= l2_empty when use_l2 else dma_rcv_empty;
-  socket_full <= l2_full when use_l2 else dma_snd_full;
-  llc_empty <= coherent_empty when COH_MODE /= ACC_COH_NONE else '1';
-  llc_full <= coherent_full when COH_MODE /= ACC_COH_NONE else '0';
+  socket_rx <= peer_input when PEER_ON_PLAIN else l2_rx when use_l2 else dma_rcv_data_out;
+  socket_empty <= peer_empty when PEER_ON_PLAIN else l2_empty when use_l2 else dma_rcv_empty;
+  socket_full <= peer_full when PEER_ON_PLAIN else l2_full when use_l2 else dma_snd_full;
+  llc_empty <= peer_empty when PEER_ON_LLC else coherent_empty when COH_MODE /= ACC_COH_NONE else '1';
+  llc_full <= peer_full when PEER_ON_LLC else coherent_full when COH_MODE /= ACC_COH_NONE else '0';
   dma_rcv_rdreq <= llc_pop when PACKET_LLC else plain_pop;
   dma_snd_wrreq <= llc_send when PACKET_LLC else plain_send;
   dma_snd_data_in <= llc_tx when PACKET_LLC else plain_tx;
 
+  cache_rx <= peer_input when PEER_ON_LLC else cache_reply;
+  memory_plain_send <= '0' when PEER_ON_PLAIN else plain_send;
+  memory_plain_pop <= '0' when PEER_ON_PLAIN else plain_pop;
+  memory_llc_send <= '0' when PEER_ON_LLC else llc_send;
+  memory_llc_pop <= '0' when PEER_ON_LLC else llc_pop;
+  peer_pop <= plain_pop when PEER_ON_PLAIN else llc_pop;
+  peer_push <= plain_send when PEER_ON_PLAIN else llc_send;
+  peer_output <= plain_tx when PEER_ON_PLAIN else llc_tx;
+  check_peer: if PEER_TEST generate
+    process(clk)
+      variable packet_open : boolean := false;
+      variable x, y : yx_vec(MAX_MCAST_DESTS - 2 downto 0) := (others => (others => '0'));
+      variable expected : dma_noc_flit_type;
+    begin
+      if rising_edge(clk) and peer_push = '1' then
+        assert peer_full = '0' report "peer FIFO overflow" severity failure;
+        if not packet_open then
+          x(0) := std_logic_vector(to_unsigned(1, YX_WIDTH));
+          if multicast_check then
+            expected := create_header_mcast(DMA_NOC_FLIT_SIZE, TB_MEM_INFO(0).y, TB_MEM_INFO(1).x,
+              y, x, TB_MEM_INFO(0).y, std_logic_vector(to_unsigned(2,YX_WIDTH)), 1, RSP_P2P);
+          else
+            expected := create_header_mcast(DMA_NOC_FLIT_SIZE, TB_MEM_INFO(0).y, TB_MEM_INFO(1).x,
+              y, x, TB_MEM_INFO(0).y, TB_MEM_INFO(1).x, 0, RSP_P2P);
+          end if;
+          assert peer_output = expected report "wrong peer response header" severity failure;
+          peer_headers <= peer_headers + 1;
+          packet_open := true;
+        else
+          assert peer_output(DMA_NOC_WIDTH-1 downto 0) = wq_data(peer_beats + peer_word_offset)
+            report "P2P payload mismatch" severity failure;
+          peer_beats <= peer_beats + 1;
+          if get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & peer_output) = PREAMBLE_TAIL then
+            peer_tails <= peer_tails + 1;
+            packet_open := false;
+          else
+            assert get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & peer_output) = PREAMBLE_BODY severity failure;
+          end if;
+        end if;
+      end if;
+    end process;
+  end generate;
+
   packet_memory: if PACKET_LLC generate
     coherent_empty <= dma_rcv_empty;
     coherent_full <= model_full;
-    cache_rx <= dma_rcv_data_out;
+    cache_reply <= dma_rcv_data_out;
   end generate;
   coherent_memory: if COH_MODE /= ACC_COH_NONE and not PACKET_LLC generate
     mem: dma_cache_test_memory generic map (PRIVATE_L2, DISJOINT, READ_DEPTH)
       port map (clk, rst, cache_read, cache_write, cache_length, cache_address, cache_ready,
-        plain_send, plain_pop, llc_send, llc_pop, plain_tx, llc_tx,
-        l2_full, l2_empty, coherent_full, coherent_empty, l2_rx, cache_rx, cache_flush, flushed, llc_write_tail);
+        memory_plain_send, memory_plain_pop, memory_llc_send, memory_llc_pop, plain_tx, llc_tx,
+        l2_full, l2_empty, coherent_full, coherent_empty, l2_rx, cache_reply, cache_flush, flushed, llc_write_tail);
     monitor: process(clk)
     begin
-      if rising_edge(clk) and rst = '1' then
+      if rising_edge(clk) and rst = '1' and not PEER_TEST then
         if bufdout_valid = '1' and bufdout_ready = '1' then
           w_flits_rx := w_flits_rx + 1;
         end if;
@@ -1137,6 +1193,48 @@ begin
       tick(10);
     end soft_reset;
 
+    -- A peer sends a two-flit request. Delaying either flit must leave memory
+    -- reads serviceable. Keep the FIFO head stable until it is consumed.
+    procedure peer_put(flit : dma_noc_flit_type) is
+    begin
+      peer_input <= flit;
+      peer_empty <= '0';
+      for i in 1 to 100 loop
+        tick(1);
+        exit when peer_pop = '1';
+        assert i < 100 report "peer request was not consumed" severity failure;
+      end loop;
+      peer_empty <= '1';
+    end procedure;
+
+    procedure peer_header(x : natural) is
+    begin
+      peer_put(create_header(DMA_NOC_FLIT_SIZE, TB_MEM_INFO(0).y,
+        std_logic_vector(to_unsigned(x, YX_WIDTH)), TB_MEM_INFO(0).y, TB_MEM_INFO(1).x, REQ_P2P, x"00"));
+    end procedure;
+
+    procedure peer_length(words : natural) is
+    begin
+      peer_put(PREAMBLE_TAIL & std_logic_vector(to_unsigned(words, DMA_NOC_WIDTH)));
+    end procedure;
+
+    procedure memory_read(idx : natural) is
+    begin
+      rd_req("ordinary read alongside P2P", idx, 8, 3);
+      for i in 1 to 1500 loop
+        tick(1); exit when exp_wr = exp_rd;
+        assert i < 1500 report "ordinary read blocked by P2P producer" severity failure;
+      end loop;
+    end procedure;
+
+    procedure wait_peer(beats : natural) is
+    begin
+      for i in 1 to 1000 loop
+        tick(1); exit when peer_beats = beats;
+        assert i < 1000 report "missing peer payload" severity failure;
+      end loop;
+    end procedure;
+
   begin
     apbi.psel <= (others => '0');
     apbi.penable <= '0';
@@ -1153,6 +1251,141 @@ begin
 
     report "esp_acc_dma_tb: scatter_gather = " & integer'image(SG) &
       ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) severity note;
+
+    if PEER_TEST then
+      boot("P2P producer progress");
+      hold_write <= true;
+      wr_ndests <= std_logic_vector(to_unsigned(1, wr_ndests'length));
+      wr_req("P2P producer", 512, 8);
+      wr_ndests <= (others => '0');
+      if not INDEPENDENT_PRODUCER then
+        -- The original producer parks the shared controller until its peer
+        -- supplies a request. This is the control for the progress test.
+        present_read(0, 8, 3);
+        for i in 1 to 128 loop
+          tick(1);
+          assert rd_grant = '0' and peer_push = '0' severity failure;
+        end loop;
+        peer_header(1); peer_length(8); hold_write <= false;
+        for i in 1 to 1000 loop
+          tick(1); exit when rd_grant = '1'; assert i < 1000 severity failure;
+        end loop;
+        rd_request <= '0';
+        wait_peer(8);
+        for i in 1 to 1000 loop
+          tick(1); exit when exp_rd = exp_wr; assert i < 1000 severity failure;
+        end loop;
+        assert errors = 0 severity failure;
+        report "P2P LEGACY CONTROL PASSED";
+        done <= true;
+        wait;
+      end if;
+      memory_read(0);
+      assert peer_headers = 0 and peer_beats = 0 severity failure;
+      peer_header(1);
+      memory_read(32);
+      peer_length(8);
+      memory_read(64);
+      assert peer_headers = 0 report "P2P header preceded first producer beat" severity failure;
+      peer_full <= '1';
+      hold_write <= false;
+      tick(8);
+      assert peer_headers = 0 severity failure;
+      peer_full <= '0';
+      wait_peer(1);
+      peer_full <= '1';
+      tick(1);
+      n := peer_beats;
+      memory_read(96);
+      assert peer_beats = n report "P2P advanced into full FIFO" severity failure;
+      peer_full <= '0';
+      wait_peer(8);
+      assert peer_headers = 1 and peer_tails = 1 severity failure;
+      report "P2P ordinary reads passed before consumer, between request flits, before data and during output stall";
+
+      -- Static multicast with unequal consumer windows, two-beat packet
+      -- limit and a producer descriptor boundary inside the second window.
+      multicast_check <= true;
+      apb_write(P2P_REG, std_logic_vector(shift_left(to_unsigned(1,32), P2P_BIT_DST_IS_P2P)));
+      apb_write(MCAST_REG, std_logic_vector(shift_left(to_unsigned(1,32), MCAST_BIT_DESTS)
+        or shift_left(to_unsigned(1,32), MCAST_BIT_PACKET) or shift_left(to_unsigned(1,32), MCAST_BIT_PACKET_SIZE)));
+      wr_req("multicast first", 640, 4);
+      peer_header(1); peer_length(3);
+      memory_read(128);
+      assert peer_beats = 8 and peer_headers = 1 report "multicast started with a missing consumer" severity failure;
+      peer_header(2); peer_length(6);
+      wait_peer(11);
+      memory_read(160);
+      assert peer_beats = 11 and peer_tails = 3 severity failure;
+      peer_header(1); peer_length(3);
+      wait_peer(12);
+      wr_req("multicast continuation", 704, 2);
+      acc_done <= '1'; tick(1); acc_done <= '0';
+      assert bank(STATUS_REG)(STATUS_BIT_DONE) = '0' severity failure;
+      wait_peer(14);
+      assert peer_tails = 5 and peer_headers = 5 report "multicast packet boundaries" severity failure;
+      wait_done("peer drain", false);
+      soft_reset("new peer job");
+      multicast_check <= false;
+      apb_write(P2P_REG, x"00000000"); apb_write(MCAST_REG, x"00000000");
+      start_run("P2P reset");
+      wr_ndests <= std_logic_vector(to_unsigned(1, wr_ndests'length));
+      wr_req("P2P reset drain", 768, 3);
+      wr_ndests <= (others => '0');
+      apb_write(CMD_REG, x"00000000");
+      tick(10);
+      assert acc_soft_reset_seen = '0' report "reset abandoned parked producer" severity failure;
+      rd_request <= '1';
+      for i in 1 to 8 loop tick(1); assert rd_grant = '0' report "new read during reset drain" severity failure; end loop;
+      rd_request <= '0';
+      peer_header(1); peer_length(7);
+      wait_peer(17); tick(16);
+      assert acc_soft_reset_seen = '1' report "reset failed to drain" severity failure;
+      start_run("P2P restart");
+      wr_ndests <= std_logic_vector(to_unsigned(1, wr_ndests'length));
+      wr_req("P2P restart", 800, 1);
+      wr_ndests <= (others => '0');
+      tick(12);
+      assert peer_headers = 6 report "unused credit leaked across jobs" severity failure;
+      peer_header(1); peer_length(1);
+      wait_peer(18);
+
+      -- Both producers share an untagged accelerator payload port. A P2P
+      -- descriptor must wait for an older memory write and vice versa.
+      check_memory <= true;
+      hold_write <= true; tick(1);
+      wr_req("older memory write", 512, 4);
+      wr_ndests <= std_logic_vector(to_unsigned(1, wr_ndests'length));
+      present_write(896, 4);
+      for i in 1 to 12 loop tick(1); assert wr_grant = '0' report "P2P bypassed a memory write" severity failure; end loop;
+      hold_write <= false;
+      for i in 1 to 2000 loop
+        tick(1); exit when wr_grant = '1'; assert i < 2000 severity failure;
+      end loop;
+      peer_word_offset <= 4;
+      wr_ndests <= (others => '0');
+      wr_request <= '0';
+      memory_read(192);
+      present_write(520, 4);
+      for i in 1 to 12 loop tick(1); assert wr_grant = '0' report "memory write bypassed P2P" severity failure; end loop;
+      peer_header(1); peer_length(4);
+      for i in 1 to 2000 loop
+        tick(1); exit when wr_grant = '1'; assert i < 2000 severity failure;
+      end loop;
+      assert peer_beats = 22 report "memory write took the P2P data stream" severity failure;
+      wr_request <= '0';
+      for i in 1 to 2000 loop tick(1); exit when wq_rd = wq_wr; assert i < 2000 severity failure; end loop;
+      n := 512;
+      if SG = 0 then n := n + to_integer(NOSG_DST_OFFSET - NOSG_SRC_OFFSET) / FLIT_BYTES; end if;
+      for i in 0 to 1 loop
+        rd_req("ordinary write readback", n + 8 * i, 4, 3, 0, true);
+        for j in 1 to 2000 loop tick(1); exit when exp_rd = exp_wr; assert j < 2000 severity failure; end loop;
+      end loop;
+      assert errors = 0 severity failure;
+      report "P2P PRODUCER TB PASSED";
+      done <= true;
+      wait;
+    end if;
 
     if PACKET_LLC then
       e0 := errors;

@@ -62,3 +62,20 @@ done
 if [[ ${2:-} == --coherent ]]; then
   run_case 1 true -1 1 true true
 fi
+
+# Producer rendezvous on each physical queue, including full without a private L2.
+for sg in 1 0; do
+  peer_paths=("0 true")
+  if [[ ${2:-} == --coherent ]]; then peer_paths=("1 true" "2 true" "3 true" "3 false"); fi
+  for path in "${peer_paths[@]}"; do
+    read -r coh private <<< "$path"
+    opts=(); tops=(work.esp_acc_dma_tb)
+    if [[ $coh != 0 ]]; then opts+=(-voptargs=-O0); tops+=(work.glbl); fi
+    log="dma_peer_sg${sg}_coh${coh}_l2_${private}.log"
+    vsim -c -quiet -t 1ps "${opts[@]}" -gPEER_TEST=true -gSG="$sg" -gDISJOINT=true \
+      -gSPLIT_ISSUE="${SPLIT_DMA_ISSUE:-false}" -gREAD_DEPTH="${DISJOINT_READ_DEPTH:-1}" \
+      -gWRITE_DEPTH="${DISJOINT_WRITE_DEPTH:-1}" -gCOH_MODE="$coh" -gPRIVATE_L2="$private" \
+      "${tops[@]}" -do 'run -all; quit -f' | tee "$log"
+    grep -q 'P2P PRODUCER TB PASSED' "$log"
+  done
+done

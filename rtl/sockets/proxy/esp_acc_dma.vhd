@@ -64,7 +64,8 @@ entity esp_acc_dma is
     disjoint_dma       : boolean                              := false;
     split_dma_issue    : boolean                              := false;
     disjoint_read_depth : integer range 1 to 2                := 1;
-    disjoint_write_depth : integer range 1 to 2               := 1);
+    disjoint_write_depth : integer range 1 to 2               := 1;
+    independent_p2p_write : boolean                          := true);
   port (
     rst           : in  std_ulogic;
     clk           : in  std_ulogic;
@@ -506,6 +507,12 @@ architecture rtl of esp_acc_dma is
    --attribute mark_debug of skip_wait_p2p_req : signal is "true";
    --attribute mark_debug of skip_wait_p2p_req_in : signal is "true";
 
+  signal admitted_rd_request : std_ulogic;
+  signal peer_request, producer_busy, producer_grant, producer_ready : std_ulogic;
+  signal memory_wr_request, memory_wr_grant, memory_data_ready : std_ulogic;
+  signal producer_push, producer_pop, legacy_peer_push, legacy_peer_pop : std_ulogic;
+  signal producer_flit, legacy_peer_flit : dma_noc_flit_type;
+
 begin  -- rtl
 
   -- The read reorder buffer holds one fragment, which covers at most two
@@ -514,36 +521,189 @@ begin  -- rtl
     report "esp_acc_dma: CONFIG_DMA_MAX_READS must be 1 (single outstanding read) or 2"
     severity failure;
 
+  -- A producer and an ordinary memory write share the untagged accelerator
+  -- data stream. Ordinary reads use independent data and packet interfaces.
+  peer_request <= '1' when independent_p2p_write and
+    (bankreg(P2P_REG)(P2P_BIT_DST_IS_P2P) = '1' or unsigned(wr_ndests) /= 0) else '0';
+  admitted_rd_request <= '0' when producer_busy = '1' and dma_state = running and
+    (bankreg(CMD_REG)(CMD_BIT_START) = '0' or pending_acc_done = '1' or acc_done = '1') else rd_request;
+  memory_wr_request <= wr_request and not peer_request and not producer_busy;
+  wr_grant <= memory_wr_grant or producer_grant;
+  bufdout_ready <= producer_ready when producer_busy = '1' else memory_data_ready;
+
+  p2p_rsp_snd_wrreq <= producer_push when independent_p2p_write else legacy_peer_push;
+  p2p_rsp_snd_data_in <= producer_flit when independent_p2p_write else legacy_peer_flit;
+  p2p_req_rcv_rdreq <= producer_pop when independent_p2p_write else legacy_peer_pop;
+
+  producer: if independent_p2p_write generate
+    type producer_state is (available, select_peer, peer_length, first_word, buffered_word, stream);
+    type lengths is array (0 to MAX_MCAST_DESTS - 1) of unsigned(31 downto 0);
+    signal state : producer_state;
+    signal consumer_left : lengths;
+    signal descriptor_left : unsigned(31 downto 0);
+    signal size : std_logic_vector(2 downto 0);
+    signal last_peer, missing_peer : natural range 0 to MAX_MCAST_DESTS - 1;
+    signal dest_x, dest_y : yx_vec(MAX_MCAST_DESTS - 1 downto 0);
+    signal need_peer, has_credit, consumer_tail, packet_tail : std_ulogic;
+    signal memory_writing : std_ulogic;
+    signal packetize : std_ulogic;
+    signal packet_limit, packet_index : unsigned(3 downto 0);
+    signal first_data, data : std_logic_vector(DMA_NOC_WIDTH - 1 downto 0);
+    signal header : dma_noc_flit_type;
+  begin
+    producer_busy <= '0' when state = available else '1';
+    producer_grant <= wr_request and peer_request when state = available and tlb_entries /= 0
+      and bankreg(STATUS_REG)(STATUS_BIT_RUN) = '1' and dma_state /= config
+      and bankreg(CMD_REG)(CMD_BIT_START) = '1' and (pending_acc_done or acc_done) = '0'
+      and memory_writing = '0' and pending_dma_write = '0' and write_desc.valid = '0' else '0';
+
+    -- A legacy direct-address write can outlive its input request and TLB flags.
+    process(clk, rst)
+    begin
+      if rst = '0' then memory_writing <= '0';
+      elsif rising_edge(clk) then
+        if sample_wr = '1' then memory_writing <= '1';
+        elsif dma_state = running then memory_writing <= '0'; end if;
+      end if;
+    end process;
+
+    -- Each multicast member supplies its own length. Close a packet when
+    -- any member exhausts its credit, retaining the others for the next one.
+    scan_peers: process(consumer_left, last_peer)
+    begin
+      need_peer <= '0';
+      has_credit <= '0';
+      consumer_tail <= '0';
+      missing_peer <= 0;
+      for i in MAX_MCAST_DESTS - 1 downto 0 loop
+        if i <= last_peer then
+          if consumer_left(i) = 0 then need_peer <= '1'; missing_peer <= i;
+          else has_credit <= '1'; end if;
+          if consumer_left(i) = 1 then consumer_tail <= '1'; end if;
+        end if;
+      end loop;
+    end process;
+
+    header <= create_header_mcast(DMA_NOC_FLIT_SIZE, local_y, local_x,
+                dest_y(MAX_MCAST_DESTS - 2 downto 0), dest_x(MAX_MCAST_DESTS - 2 downto 0),
+                dest_y(last_peer), dest_x(last_peer), last_peer, RSP_P2P);
+    packet_tail <= '1' when descriptor_left = 1 or consumer_tail = '1' or
+      (packetize = '1' and packet_index = packet_limit) else '0';
+    data <= first_data when state = buffered_word else fix_endian(bufdout_data, size);
+    producer_flit <= header when state = first_word else
+                     PREAMBLE_TAIL & data when packet_tail = '1' else PREAMBLE_BODY & data;
+    producer_pop <= not p2p_req_rcv_empty when (state = select_peer and need_peer = '1')
+                                             or state = peer_length else '0';
+    producer_ready <= not p2p_rsp_snd_full when state = first_word or state = stream else '0';
+    producer_push <= not p2p_rsp_snd_full when state = buffered_word else
+                     producer_ready and bufdout_valid;
+
+    sequence_write: process(clk, rst)
+      variable words : unsigned(31 downto 0);
+    begin
+      if rst = '0' then
+        state <= available;
+        consumer_left <= (others => (others => '0'));
+        descriptor_left <= (others => '0');
+        dest_x <= (others => (others => '0')); dest_y <= (others => (others => '0'));
+        size <= HSIZE_WORD;
+        last_peer <= 0;
+        packet_index <= (others => '0');
+        packet_limit <= (others => '0');
+        packetize <= '0';
+        first_data <= (others => '0');
+      elsif rising_edge(clk) then
+        case state is
+          when available =>
+            if dma_state = reset or dma_state = idle then
+              consumer_left <= (others => (others => '0'));
+            elsif producer_grant = '1' then
+              words := unsigned(wr_length);
+              if scatter_gather = 0 then words := shift_right(words, log2(DMA_NOC_WIDTH / 32)); end if;
+              descriptor_left <= words;
+              size <= wr_size;
+              packetize <= p2p_mcast_packet;
+              packet_limit <= unsigned(p2p_mcast_depth);
+              if has_credit = '0' then
+                if unsigned(wr_ndests) /= 0 then last_peer <= to_integer(unsigned(wr_ndests)) - 1;
+                else last_peer <= to_integer(unsigned(bankreg(MCAST_REG)(
+                        MCAST_BIT_DESTS + MCAST_WIDTH_DESTS - 1 downto MCAST_BIT_DESTS))); end if;
+              end if;
+              if words /= 0 then state <= select_peer; end if;
+            end if;
+          when select_peer =>
+            if need_peer = '0' then state <= first_word;
+            elsif producer_pop = '1' then
+              dest_x(missing_peer) <= p2p_dst_x;
+              dest_y(missing_peer) <= p2p_dst_y;
+              state <= peer_length;
+            end if;
+          when peer_length =>
+            if producer_pop = '1' then
+              words := unsigned(p2p_req_rcv_data_out(31 downto 0));
+              if DMA_NOC_WIDTH > ARCH_BITS then words := shift_right(words, dma_word_bits); end if;
+              consumer_left(missing_peer) <= words;
+              state <= select_peer;
+            end if;
+          when first_word =>
+            -- Accept the first beat on the edge that injects the header.
+            if producer_push = '1' then
+              first_data <= fix_endian(bufdout_data, size);
+              packet_index <= (others => '0');
+              state <= buffered_word;
+            end if;
+          when buffered_word | stream =>
+            if producer_push = '1' then
+              descriptor_left <= descriptor_left - 1;
+              for i in consumer_left'range loop
+                if i <= last_peer then consumer_left(i) <= consumer_left(i) - 1; end if;
+              end loop;
+              if descriptor_left = 1 then state <= available;
+              elsif consumer_tail = '1' then state <= select_peer;
+              elsif packet_tail = '1' then state <= first_word;
+              else packet_index <= packet_index + 1; state <= stream; end if;
+            end if;
+        end case;
+      end if;
+    end process;
+  end generate;
+
+  shared_p2p_write: if not independent_p2p_write generate
+    producer_busy <= '0'; producer_grant <= '0'; producer_ready <= '0';
+    producer_push <= '0'; producer_pop <= '0'; producer_flit <= (others => '0');
+  end generate;
+
   read_length <= rd_length;
 
-  -- A dynamic P2P request waits for both ordinary DMA descriptors to drain.
+  -- Consumer-side P2P reads use ordered service. An independent producer
+  -- may occupy the write data port while ordinary reads are admitted.
   -- Qualify the per-request sidebands with valid: idle ports are don't-care.
   plain_requests <= '1' when disjoint_dma and tlb_entries /= 0
     and bankreg(P2P_REG)(P2P_BIT_SRC_IS_P2P) = '0'
-    and bankreg(P2P_REG)(P2P_BIT_DST_IS_P2P) = '0'
-    and (rd_request = '0' or unsigned(rd_source) = 0)
-    and (wr_request = '0' or unsigned(wr_ndests) = 0) else '0';
+    and (independent_p2p_write or bankreg(P2P_REG)(P2P_BIT_DST_IS_P2P) = '0')
+    and (admitted_rd_request = '0' or unsigned(rd_source) = 0)
+    and (memory_wr_request = '0' or unsigned(wr_ndests) = 0) else '0';
   disjoint_busy <= any_reads or write_desc.valid;
   disjoint_mode <= '1' when disjoint_busy = '1' or
     (plain_requests = '1' and dma_state = running and tlb_req_ready = '1'
      and pending_dma_read = '0' and pending_dma_write = '0' and ot_read_count = 0) else '0';
 
-  accept_read <= rd_request and read_space when disjoint_mode = '1'
+  accept_read <= admitted_rd_request and read_space when disjoint_mode = '1'
     and plain_requests = '1' and bankreg(CMD_REG)(CMD_BIT_START) = '1'
     and (pending_acc_done or acc_done) = '0' else '0';
   final_write_beat <= write_retired when write_desc.remaining = 0 else '0';
   write_space <= not waiting_write.valid or final_write_beat when QUEUED_WRITES else
                  not write_desc.valid;
-  accept_write <= wr_request and write_space when disjoint_mode = '1'
+  accept_write <= memory_wr_request and write_space when disjoint_mode = '1'
     and plain_requests = '1' and bankreg(CMD_REG)(CMD_BIT_START) = '1'
     and (pending_acc_done or acc_done) = '0' else '0';
   rd_grant <= accept_read when disjoint_mode = '1' else legacy_rd_grant;
-  wr_grant <= accept_write when disjoint_mode = '1' else legacy_wr_grant;
+  memory_wr_grant <= accept_write when disjoint_mode = '1' else legacy_wr_grant;
 
   issue_read <= read_eligible when disjoint_mode = '1' else
-                '0' when dma_state = running and plain_requests = '1' else rd_request;
+                '0' when dma_state = running and plain_requests = '1' else admitted_rd_request;
   issue_write <= write_desc.valid when disjoint_mode = '1' else
-                 '0' when dma_state = running and plain_requests = '1' else wr_request;
+                 '0' when dma_state = running and plain_requests = '1' else memory_wr_request;
 
   llc_read <= '1' when coherence = ACC_COH_LLC or coherence = ACC_COH_RECALL else '0';
 
@@ -1230,10 +1390,10 @@ begin  -- rtl
         size_r <= wr_size;
         if wr_ndests = conv_std_logic_vector(0, 6) then
           p2p_mcast_ndests <= to_integer(unsigned(bankreg(MCAST_REG)(MCAST_BIT_DESTS + MCAST_WIDTH_DESTS - 1 downto MCAST_BIT_DESTS)));
-          p2p_store <= bankreg(P2P_REG)(P2P_BIT_DST_IS_P2P);
+          if not independent_p2p_write then p2p_store <= bankreg(P2P_REG)(P2P_BIT_DST_IS_P2P); end if;
         else
           p2p_mcast_ndests <= to_integer(unsigned(wr_ndests)) - 1;
-          p2p_store <= '1';
+          if not independent_p2p_write then p2p_store <= '1'; end if;
         end if;
       elsif dma_tran_done = '1' then
         p2p_load <= '0';
@@ -1280,8 +1440,8 @@ begin  -- rtl
     end if;
   end process sample_acc_done;
 
-  dma_roundtrip: process (dma_state, rst, burst_count, p2p_count, word_count,
-                          tlb_count, rd_request, bufdin_ready, wr_request, bufdout_valid, bufdout_data,
+  dma_roundtrip: process (producer_busy, dma_state, rst, burst_count, p2p_count, word_count,
+                          tlb_count, admitted_rd_request, bufdin_ready, memory_wr_request, bufdout_valid, bufdout_data,
                           bankreg, pending_acc_done, dma_snd_full_int, dma_rcv_empty_int,
                           dma_rcv_data_out_int, header_r, payload_address_r, payload_length_r,
                           dma_tran_start, tlb_empty, pending_dma_write, pending_dma_read,
@@ -1360,9 +1520,9 @@ begin  -- rtl
     dma_snd_wrreq_int <= '0';
     dma_rcv_rdreq_int <= '0';
 
-    p2p_rsp_snd_data_in <= (others => '0');
-    p2p_rsp_snd_wrreq <= '0';
-    p2p_req_rcv_rdreq <= '0';
+    legacy_peer_flit <= (others => '0');
+    legacy_peer_push <= '0';
+    legacy_peer_pop <= '0';
 
     p2p_src_index_inc <= '0';
 
@@ -1415,7 +1575,7 @@ begin  -- rtl
     bufdin_last <= '0';
     acc_tag_lookup_id <= rsp_tran_id;  -- default: look up current response's tag
     legacy_wr_grant <= '0';
-    bufdout_ready <= '0';
+    memory_data_ready <= '0';
 
     clear_acc_done <= '0';
     flush <= '0';
@@ -1487,7 +1647,7 @@ begin  -- rtl
         --    this causes an interrupt. At this point we wait for the software to
         --    reset the FSM and the accelerator by writing a 0 to the command
         --    register (goto wait_for_completion).
-        -- 4) If there is a rd_request, a read transaction is initiated.
+        -- 4) If there is a admitted_rd_request, a read transaction is initiated.
         -- 5) If there is a write request, initiate a write. The disjoint
         --    scheduler alternates directions when both have a fragment ready.
         -- Priority 1: dispatch pending fragments from TLB (scatter-gather)
@@ -1593,7 +1753,7 @@ begin  -- rtl
               dma_snd_delay <= dma_snd_full_int;
               if dma_snd_full_int = '0' then
                 write_burst <= '1';
-                bufdout_ready <= '1';
+                memory_data_ready <= '1';
                 if bufdout_valid = '1' then
                   dma_snd_wrreq_int <= '1';
                   dma_snd_data_in_int <= payload_data;
@@ -1625,12 +1785,12 @@ begin  -- rtl
         -- progress. A read in flight would otherwise be delivered to an
         -- accelerator that has just been reset. While waiting, no new
         -- request is accepted.
-        elsif bankreg(CMD_REG)(CMD_BIT_LAST downto 0) = zero(CMD_BIT_LAST downto 0) and disjoint_busy = '0' then
+        elsif producer_busy = '0' and bankreg(CMD_REG)(CMD_BIT_LAST downto 0) = zero(CMD_BIT_LAST downto 0) and disjoint_busy = '0' then
           if pending_dma_read = '0' and pending_dma_write = '0' and ot_read_count = 0 then
             dma_next <= reset;
           end if;
         -- Priority 3: accelerator done (only when no outstanding DMA)
-        elsif disjoint_busy = '0' and pending_acc_done = '1' and pending_dma_read = '0' and pending_dma_write = '0'
+        elsif producer_busy = '0' and disjoint_busy = '0' and pending_acc_done = '1' and pending_dma_read = '0' and pending_dma_write = '0'
           and ot_read_count = 0 then
           if coherence = ACC_COH_FULL then
             flush <= '1';
@@ -1701,14 +1861,14 @@ begin  -- rtl
         if dma_snd_full_int = '0' or coherence = ACC_COH_FULL then
           -- Issue the rd_grant pulse exactly once per visit to rd_handshake.
           -- This avoids phantom grants when an accelerator (running in
-          -- multi-outstanding/concurrent mode) re-asserts rd_request before
+          -- multi-outstanding/concurrent mode) re-asserts admitted_rd_request before
           -- the previous request has been dispatched to the TLB.
           if issue_read = '1' and rd_handshaken = '0' then
             legacy_rd_grant <= '1';
             rd_handshaken_n <= '1';
           end if;
           -- Once the grant pulse has been issued (or the accelerator dropped
-          -- rd_request, matching the legacy single-outstanding protocol), wait
+          -- admitted_rd_request, matching the legacy single-outstanding protocol), wait
           -- for the TLB to be ready, then dispatch.
           if rd_handshaken = '1' or issue_read = '0' then
             if dma_tran_start = '1' and scatter_gather /= 0 then
@@ -1791,7 +1951,7 @@ begin  -- rtl
         if skip_wait_p2p_req = '1' then
           dma_next <= send_header;
         elsif p2p_req_rcv_empty = '0' then
-          p2p_req_rcv_rdreq <= '1';
+          legacy_peer_pop <= '1';
           if count_n_dest = p2p_mcast_ndests then
               sample_flits <= '1';
           end if;
@@ -1806,8 +1966,8 @@ begin  -- rtl
           else
             p2p_length_v := p2p_req_rcv_data_out(31 downto 0);
           end if;
-          p2p_rsp_snd_data_in <= header_r;
-          p2p_req_rcv_rdreq <= '1';
+          legacy_peer_flit <= header_r;
+          legacy_peer_pop <= '1';
           if count_n_dest = p2p_mcast_ndests then
             dma_next <= send_header;
           else
@@ -1836,11 +1996,11 @@ begin  -- rtl
           --in the case the consumer requested more data than the last burst,
           --we don't need to sample a new header, and can send the same p2p_header
           if skip_wait_p2p_req = '1'  then
-            p2p_rsp_snd_data_in <= p2p_header_r;
+            legacy_peer_flit <= p2p_header_r;
           else
-            p2p_rsp_snd_data_in <= header_r;
+            legacy_peer_flit <= header_r;
           end if;
-          p2p_rsp_snd_wrreq <= '1';
+          legacy_peer_push <= '1';
           dma_tran_header_sent <= '1';
           dma_next <= request_data;
         end if;
@@ -1899,11 +2059,11 @@ begin  -- rtl
         if ((msg = RSP_P2P and p2p_rsp_snd_full = '0') or
             (msg /= RSP_P2P and dma_snd_full_int = '0')) then
           write_burst <= '1';
-          bufdout_ready <= '1';
+          memory_data_ready <= '1';
           if bufdout_valid = '1' then
             if msg = RSP_P2P  then
-              p2p_rsp_snd_data_in <= payload_data;
-              p2p_rsp_snd_wrreq <= '1';
+              legacy_peer_flit <= payload_data;
+              legacy_peer_push <= '1';
             else
               dma_snd_data_in_int <= payload_data;
               dma_snd_wrreq_int <= '1';
@@ -2429,11 +2589,11 @@ begin  -- rtl
   mon_dvfs.vf <= "1000";
   mon_dvfs.transient <= '0';
 
-  noc_delay <= dma_snd_delay or dma_rcv_delay;
+  noc_delay <= dma_snd_delay or dma_rcv_delay or (producer_busy and p2p_rsp_snd_full);
   acc_idle <= '1' when dma_state = idle and bankreg(CMD_REG)(CMD_BIT_START) = '0' else '0';
   mon_dvfs.acc_idle <= acc_idle;
   mon_dvfs.traffic <= noc_delay;
-  mon_dvfs.burst <= burst;
+  mon_dvfs.burst <= burst or producer_busy;
 
   -----------------------------------------------------------------------------
   -- Direct acc access

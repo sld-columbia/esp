@@ -2544,6 +2544,8 @@ def gen_noc_interface(acc, noc_width, template_dir, out_dir, is_axi):
                 f.write("      split_dma_issue    => " + str(acc.split_dma_issue).lower() + ",\n")
             elif "-- <<disjoint_dma>>" in tline:
                 f.write("      disjoint_dma       => " + str(acc.disjoint_dma).lower() + ",\n")
+            elif "-- <<independent_p2p_write>>" in tline:
+                f.write("      independent_p2p_write => " + str(acc.independent_p2p_write).lower() + ",\n")
             elif tline.find("-- <<tlb_entries>>") >= 0:
                 f.write(
                     "  constant tlb_entries   : integer                := " + str(acc.data) + ";\n")
@@ -2953,6 +2955,10 @@ for acc in accelerators:
     e = elem.getroot()
     for xmlacc in e.findall('accelerator'):
         acc_name = xmlacc.get('name')
+        p2p_write = xmlacc.get('independent_p2p_write', '1').lower()
+        if p2p_write not in ('0', '1', 'false', 'true', 'no', 'yes'):
+            raise ValueError("Invalid independent_p2p_write setting for " + acc)
+        accd.independent_p2p_write = p2p_write in ('1', 'true', 'yes')
 
         print("    INFO: Retrieving information for " + acc)
         if "desc" in xmlacc.attrib:

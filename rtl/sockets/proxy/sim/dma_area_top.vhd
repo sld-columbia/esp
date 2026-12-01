@@ -25,7 +25,8 @@ use work.esp_acc_regmap.all;
 
 entity dma_area_top is
   generic (disjoint_dma, split_dma_issue : boolean := false;
-           disjoint_read_depth, disjoint_write_depth : integer range 1 to 2 := 1);
+           disjoint_read_depth, disjoint_write_depth : integer range 1 to 2 := 1;
+           independent_p2p_write : boolean := true);
   port (
     rst           : in  std_ulogic;
     clk           : in  std_ulogic;
@@ -115,7 +116,8 @@ begin
       io_x => (others => '0'), io_y => (others => '0'), tlb_entries => 16,
       disjoint_dma => disjoint_dma, split_dma_issue => split_dma_issue,
       disjoint_read_depth => disjoint_read_depth,
-      disjoint_write_depth => disjoint_write_depth)
+      disjoint_write_depth => disjoint_write_depth,
+      independent_p2p_write => independent_p2p_write)
     port map (
       rst => rst,
       clk => clk,
