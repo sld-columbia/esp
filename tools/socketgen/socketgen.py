@@ -2535,6 +2535,8 @@ def gen_noc_interface(acc, noc_width, template_dir, out_dir, is_axi):
                     "  constant devid         : devid_t                := SLD_" +
                     acc.name.upper() +
                     ";\n")
+            elif "-- <<disjoint_dma>>" in tline:
+                f.write("      disjoint_dma       => " + str(acc.disjoint_dma).lower() + ",\n")
             elif tline.find("-- <<tlb_entries>>") >= 0:
                 f.write(
                     "  constant tlb_entries   : integer                := " + str(acc.data) + ";\n")
@@ -2972,6 +2974,10 @@ for acc in accelerators:
         # (dma_read_ctrl_data_tag / dma_read_chnl_tag / dma_read_chnl_last).
         # Default false keeps every pre-multiOT wrapper elaborating unchanged.
         accd.multiot = xmlacc.get('multiot', '0') in ('1', 'true', 'yes')
+
+        # The accelerator guarantees that concurrent reads and writes touch
+        # disjoint physical bytes, including after scatter-gather translation.
+        accd.disjoint_dma = xmlacc.get('disjoint_dma', '0') in ('1', 'true', 'yes')
 
         if "hls_tool" in xmlacc.attrib:
             accd.hls_tool = xmlacc.get('hls_tool')

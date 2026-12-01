@@ -839,7 +839,8 @@ package tile is
       exp_registers      : integer range 0 to 1;
       scatter_gather     : integer range 0 to 1;
       has_l2             : integer range 0 to 1;
-      tlb_entries        : integer);
+      tlb_entries        : integer;
+      disjoint_dma       : boolean := false);
     port (
       rst                           : in  std_ulogic;
       clk                           : in  std_ulogic;
@@ -953,7 +954,9 @@ package tile is
       tlb_wr_address       : in  std_logic_vector((log2xx(tlb_entries) -1) downto 0);
       tlb_datain           : in  std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
       dma_address          : out std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
-      dma_length           : out std_logic_vector(31 downto 0));
+      dma_length           : out std_logic_vector(31 downto 0);
+      -- Return to arbitration after dispatching one translated fragment.
+      single_fragment      : in  std_ulogic := '0');
   end component;
 
   component tile_dvfs

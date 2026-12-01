@@ -105,7 +105,9 @@ entity esp_acc_tlb is
     tlb_wr_address       : in  std_logic_vector((log2xx(tlb_entries) -1) downto 0);
     tlb_datain           : in  std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
     dma_address          : out std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
-    dma_length           : out std_logic_vector(31 downto 0)
+    dma_length           : out std_logic_vector(31 downto 0);
+    -- Return to arbitration after dispatching one translated fragment.
+    single_fragment      : in  std_ulogic := '0'
     );
 
 end esp_acc_tlb;
@@ -287,7 +289,7 @@ begin  -- tlb
 
   tlb_fsm_proc: process(tlb_fsm_current, rd_request, wr_request, tlb_empty_int,
                         dma_tran_header_sent, remaining_length,
-                        outstanding_count,
+                        outstanding_count, single_fragment,
                         src_is_p2p, dst_is_p2p, is_p2p)
   begin  -- process tlb_fsm_proc
     pt_fsm_sample_0 <= '0';
@@ -348,7 +350,7 @@ begin  -- tlb
         dma_tran_start <= '1';
         if dma_tran_header_sent = '1' then
           dispatch_fragment <= '1';
-          if (remaining_length = zero) or (is_p2p = '1') then
+          if (remaining_length = zero) or (is_p2p = '1') or single_fragment = '1' then
             -- Last fragment dispatched; drain outstanding transactions
             tlb_fsm_next <= tlb_s5;
           else
@@ -453,7 +455,7 @@ begin  -- tlb
         ctx_valid(to_integer(next_id)) <= '1';
         ctx_is_read(to_integer(next_id)) <= pending_dma_read_int;
         ctx_acc_tag(to_integer(next_id)) <= rd_tag_latched;
-        if (remaining_length = zero) or (is_p2p = '1') then
+        if (remaining_length = zero) or (is_p2p = '1') or single_fragment = '1' then
           ctx_last_frag(to_integer(next_id)) <= '1';
           all_dispatched <= '1';
         else
@@ -465,7 +467,7 @@ begin  -- tlb
         ctx_valid(to_integer(next_id)) <= '1';
         ctx_is_read(to_integer(next_id)) <= pending_dma_read_int;
         ctx_acc_tag(to_integer(next_id)) <= rd_tag_latched;
-        if (remaining_length = zero) or (is_p2p = '1') then
+        if (remaining_length = zero) or (is_p2p = '1') or single_fragment = '1' then
           ctx_last_frag(to_integer(next_id)) <= '1';
           all_dispatched <= '1';
         else

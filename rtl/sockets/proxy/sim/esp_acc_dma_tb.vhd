@@ -30,8 +30,10 @@
 --     N2   two back-to-back reads
 --     N3   two back-to-back writes
 --
--- The expected number of outstanding reads follows CFG_DMA_MAX_READS, so the
--- same testbench runs in classic and multiOT configurations.
+-- D1 compares disjoint streams and reads back the stored output. D2-D5
+-- exercise coincident tails, fragmented stalls, reset and packet arbitration.
+-- AXI_OT selects D1 against the real AXI proxy. Other tests control return
+-- timing and ordering directly. DISJOINT limits requests to one per direction.
 --
 -- Run from an existing SoC modelsim workspace (all packages precompiled):
 --   see run_dma_tb.sh next to this file.
@@ -55,7 +57,11 @@ use work.esp_acc_regmap.all;
 
 entity esp_acc_dma_tb is
   generic (
-    SG : integer range 0 to 1 := 1);
+    SG : integer range 0 to 1 := 1;
+    DISJOINT : boolean := false;
+    -- -1 uses the directed packet model. 0/1 selects the real AXI proxy
+    -- with its memory-tile multiple-outstanding option disabled/enabled.
+    AXI_OT : integer range -1 to 1 := -1);
 end esp_acc_dma_tb;
 
 architecture tb of esp_acc_dma_tb is
@@ -161,6 +167,18 @@ architecture tb of esp_acc_dma_tb is
   signal a_bp      : boolean := false;  -- random bufdin_ready
   signal w_bp      : boolean := false;  -- random bufdout_valid
 
+  signal hold_read, hold_write : boolean := false;
+  signal check_memory : boolean := false;
+  signal overlap_cycles, paired_tails : natural := 0;
+
+  -- A 64-flit output buffer that can also be read back. With scatter-gather,
+  -- virtual index 512 starts the second page, on the other memory tile.
+  function output_base return unsigned is
+  begin
+    if SG = 1 then return v2p(512 * FLIT_BYTES); end if;
+    return NOSG_DST_OFFSET + 512 * FLIT_BYTES;
+  end function;
+
   -- DUT ports
   signal apbi : apb_slv_in_type;
   signal apbo : apb_slv_out_type;
@@ -194,6 +212,19 @@ architecture tb of esp_acc_dma_tb is
   signal dma_snd_data_in : dma_noc_flit_type;
   signal dma_snd_full : std_ulogic := '0';
 
+  component dma_axi_test_memory is
+    generic (multi_ot : integer);
+    port (
+      clk, rst             : in std_logic;
+      req_push, rsp_pop    : in std_logic;
+      req_data             : in dma_noc_flit_type;
+      req_full, rsp_empty  : out std_logic;
+      rsp_data             : out dma_noc_flit_type;
+      write_beat           : out std_logic
+    );
+  end component;
+  signal axi_write_beat, axi_full, model_full : std_logic;
+
   -- The accelerator model is idle between a software reset and the next start
   signal acc_soft_reset_seen : std_ulogic := '0';
 
@@ -207,8 +238,9 @@ begin
 
   dut : entity work.esp_acc_dma
     generic map (
+      disjoint_dma   => DISJOINT,
       tech           => virtex7,
-      mem_num        => 2,
+      mem_num        => 1 + boolean'pos(AXI_OT < 0),
       mem_info       => TB_MEM_INFO,
       io_y           => std_logic_vector(to_unsigned(1, YX_WIDTH)),
       io_x           => std_logic_vector(to_unsigned(0, YX_WIDTH)),
@@ -283,6 +315,23 @@ begin
   -- plane and answers reads (page table, memory, P2P source) on the receive
   -- queue. Write bursts are checked against the address-derived pattern.
   -----------------------------------------------------------------------------
+  dma_snd_full <= axi_full when AXI_OT >= 0 else model_full;
+  axi_memory: if AXI_OT >= 0 generate
+
+    mem: dma_axi_test_memory
+      generic map (multi_ot => AXI_OT)
+      port map (clk => clk, rst => rst, req_push => dma_snd_wrreq, rsp_pop => dma_rcv_rdreq,
+                req_data => dma_snd_data_in, req_full => axi_full, rsp_empty => dma_rcv_empty,
+                rsp_data => dma_rcv_data_out, write_beat => axi_write_beat);
+    count_writes: process(clk)
+    begin
+      if rising_edge(clk) and axi_write_beat = '1' then
+        w_flits_rx := w_flits_rx + 1;
+      end if;
+    end process;
+  end generate;
+
+  directed_memory: if AXI_OT < 0 generate
   mem_model : process (clk)
     constant PMAX : integer := 256;
     type pk_t is (k_read, k_pt, k_p2p);
@@ -304,6 +353,9 @@ begin
     variable f_wr   : integer := 0;
     variable f_rd   : integer := 0;
     type rx_t is (rx_hdr, rx_addr, rx_len, rx_wdata);
+    type output_words is array (0 to 63) of word_t;
+    variable output_buffer : output_words;
+    variable beat_address : unsigned(31 downto 0);
     variable rx      : rx_t := rx_hdr;
     variable cur_msg : noc_msg_type;
     variable cur_id  : dma_tran_id_type;
@@ -318,6 +370,7 @@ begin
   begin
     if rising_edge(clk) then
       if tb_flush = '1' then
+        output_buffer := (others => (others => '0'));
         p_tail := 0;
         f_wr := 0;
         f_rd := 0;
@@ -380,7 +433,14 @@ begin
                 rx := rx_hdr;
               end if;
             when rx_wdata =>
-              if fl(DMA_NOC_WIDTH - 1 downto 0) /= pattern(cur_addr + to_unsigned(FLIT_BYTES * cur_cnt, 32)) then
+              beat_address := cur_addr + to_unsigned(FLIT_BYTES * cur_cnt, 32);
+              if check_memory then
+                if beat_address >= output_base and beat_address < output_base + 64 * FLIT_BYTES then
+                  output_buffer(to_integer(beat_address - output_base) / FLIT_BYTES) := fl(DMA_NOC_WIDTH - 1 downto 0);
+                else
+                  err("write outside the output buffer");
+                end if;
+              elsif fl(DMA_NOC_WIDTH - 1 downto 0) /= pattern(beat_address) then
                 err("memory model: write data mismatch at address 0x" &
                     integer'image(to_integer(cur_addr(31 downto 28))) & "... beat " &
                     integer'image(cur_cnt));
@@ -460,7 +520,12 @@ begin
               end if;
               case pq(i).kind is
                 when k_read =>
-                  fl(DMA_NOC_WIDTH - 1 downto 0) := pattern(pq(i).addr + to_unsigned(FLIT_BYTES * k, 32));
+                  beat_address := pq(i).addr + to_unsigned(FLIT_BYTES * k, 32);
+                  if check_memory and beat_address >= output_base and beat_address < output_base + 64 * FLIT_BYTES then
+                    fl(DMA_NOC_WIDTH - 1 downto 0) := output_buffer(to_integer(beat_address - output_base) / FLIT_BYTES);
+                  else
+                    fl(DMA_NOC_WIDTH - 1 downto 0) := pattern(beat_address);
+                  end if;
                 when k_pt =>
                   fl(31 downto 0) := std_logic_vector(chunk_base(k));
                 when k_p2p =>
@@ -481,6 +546,7 @@ begin
       end if;
     end if;
   end process mem_model;
+  end generate;
 
   -- Back-pressure generators and accelerator-side channels
   channels : process (clk)
@@ -492,9 +558,9 @@ begin
       lfsr := fb & lfsr(15 downto 1);
 
       if m_bp then
-        dma_snd_full <= lfsr(4);
+        model_full <= lfsr(4);
       else
-        dma_snd_full <= '0';
+        model_full <= '0';
       end if;
 
       -- accelerator model state
@@ -506,6 +572,8 @@ begin
 
       if acc_soft_reset_seen = '1' or (rst = '1' and acc_rst = '0') then
         bufdin_ready <= '0';
+      elsif hold_read then
+        bufdin_ready <= '0';
       elsif a_bp then
         bufdin_ready <= lfsr(7);
       else
@@ -516,7 +584,7 @@ begin
       if bufdout_valid = '1' and bufdout_ready = '1' then
         wq_rd := wq_rd + 1;
       end if;
-      if wq_rd < wq_wr and not (w_bp and lfsr(9) = '1') then
+      if wq_rd < wq_wr and not hold_write and not (w_bp and lfsr(9) = '1') then
         bufdout_valid <= '1';
         bufdout_data <= wq_data(wq_rd);
       else
@@ -528,10 +596,32 @@ begin
   -- Scoreboard on the accelerator read channel
   checker : process (clk)
     variable flagged : boolean := false;
+    variable stalled : boolean := false;
+    variable held_data : word_t;
+    variable held_tag : tag_t;
+    variable held_last : std_ulogic;
   begin
     if rising_edge(clk) then
       if tb_flush = '1' then
         flagged := false;
+        stalled := false;
+        overlap_cycles <= 0;
+        paired_tails <= 0;
+      else
+        if stalled and (bufdin_valid /= '1' or bufdin_data /= held_data or
+                        bufdin_tag /= held_tag or bufdin_last /= held_last) then
+          err("offered read data, tag or last changed under backpressure");
+        end if;
+        stalled := bufdin_valid = '1' and bufdin_ready = '0';
+        held_data := bufdin_data;
+        held_tag := bufdin_tag;
+        held_last := bufdin_last;
+        if (bufdin_valid and bufdin_ready and bufdout_valid and bufdout_ready) = '1' then
+          overlap_cycles <= overlap_cycles + 1;
+          if bufdin_last = '1' and get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_snd_data_in) = PREAMBLE_TAIL then
+            paired_tails <= paired_tails + 1;
+          end if;
+        end if;
       end if;
       if bufdin_valid = '1' and acc_soft_reset_seen = '1' and not flagged then
         flagged := true;
@@ -652,8 +742,7 @@ begin
     end beat_addr;
 
     -- Read request: index and length in DMA flits
-    procedure rd_req (name : string; idx, len : natural; tag : natural; src : natural := 0) is
-      variable k : integer := 0;
+    procedure present_read (idx, len, tag : natural; src : natural := 0; readback : boolean := false) is
       variable t : tag_t;
     begin
       if SG = 1 then
@@ -664,6 +753,8 @@ begin
       for i in 0 to len - 1 loop
         if src /= 0 then
           exp_data(exp_wr) := p2p_pattern(i);
+        elsif readback then
+          exp_data(exp_wr) := not pattern(beat_addr(idx, i, false));
         else
           exp_data(exp_wr) := pattern(beat_addr(idx, i, false));
         end if;
@@ -686,6 +777,12 @@ begin
       rd_tag_in <= t;
       rd_source <= std_logic_vector(to_unsigned(src, 6));
       rd_request <= '1';
+    end present_read;
+
+    procedure rd_req (name : string; idx, len, tag : natural; src : natural := 0; readback : boolean := false) is
+      variable k : integer := 0;
+    begin
+      present_read(idx, len, tag, src, readback);
       loop
         wait until rising_edge(clk);
         exit when rd_grant = '1';
@@ -699,11 +796,11 @@ begin
     end rd_req;
 
     -- Write request: index and length in DMA flits; data follows on bufdout
-    procedure wr_req (name : string; idx, len : natural) is
-      variable k : integer := 0;
+    procedure present_write (idx, len : natural) is
     begin
       for i in 0 to len - 1 loop
         wq_data(wq_wr) := pattern(beat_addr(idx, i, true));
+        if check_memory then wq_data(wq_wr) := not wq_data(wq_wr); end if;
         wq_wr := wq_wr + 1;
       end loop;
       w_flits_exp := w_flits_exp + len;
@@ -715,6 +812,12 @@ begin
         wr_length <= std_logic_vector(to_unsigned(len * 2, 32));
       end if;
       wr_request <= '1';
+    end present_write;
+
+    procedure wr_req (name : string; idx, len : natural) is
+      variable k : integer := 0;
+    begin
+      present_write(idx, len);
       loop
         wait until rising_edge(clk);
         exit when wr_grant = '1';
@@ -726,6 +829,22 @@ begin
       end loop;
       wr_request <= '0';
     end wr_req;
+
+    procedure issue_pair (ri, rn, wi, wn : natural) is
+    begin
+      present_read(ri, rn, 3);
+      present_write(wi, wn);
+      wait until rising_edge(clk);
+      if (rd_grant and wr_grant) /= '1' then err("simultaneous descriptors were not accepted"); end if;
+      rd_request <= '0';
+      wr_request <= '0';
+      -- The descriptor producer may change every field after a handshake.
+      rd_index <= (others => '1');
+      wr_index <= (others => '1');
+      rd_length <= (others => '0');
+      wr_length <= (others => '0');
+      rd_tag_in <= (others => '0');
+    end issue_pair;
 
     -- Wait until every expected beat has moved
     procedure wait_all (name : string; timeout : natural) is
@@ -791,7 +910,7 @@ begin
     report "esp_acc_dma_tb: scatter_gather = " & integer'image(SG) &
       ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) severity note;
 
-    if SG = 1 then
+    if SG = 1 and AXI_OT < 0 then
       -------------------------------------------------------------------------
       e0 := errors;
       m_latency <= 20; m_swap <= false; m_bp <= false; a_bp <= false; w_bp <= false;
@@ -807,7 +926,7 @@ begin
       rd_req("T2", 0, 16, 1);
       rd_req("T2", 100, 16, 2);
       wait_all("T2", 5000);
-      if MAX_OT > 1 then
+      if MAX_OT > 1 and not DISJOINT then
         n := 2;
       else
         n := 1;
@@ -920,7 +1039,7 @@ begin
       wait_all("T8", 5000);
       verdict("T8", e0);
 
-    else
+    elsif SG = 0 and AXI_OT < 0 then
       -------------------------------------------------------------------------
       e0 := errors;
       m_latency <= 20;
@@ -946,12 +1065,115 @@ begin
       verdict("N3", e0);
     end if;
 
+    e0 := errors;
+    boot("D1 simultaneous streams and output readback");
+    check_memory <= true;
+    m_latency <= 24;
+    tick(1);
+    if DISJOINT then
+      issue_pair(0, 64, 512, 64);
+    else
+      rd_req("D1", 0, 64, 3);
+      wr_req("D1", 512, 64);
+    end if;
+    wait_all("D1", 3000);
+    if DISJOINT and AXI_OT /= 0 and overlap_cycles = 0 then
+      err("D1: serialized payloads");
+    elsif not DISJOINT and overlap_cycles /= 0 then
+      err("D1: legacy socket unexpectedly overlapped");
+    end if;
+    report "D1 simultaneous payload cycles = " & integer'image(overlap_cycles);
+    n := 512;
+    if SG = 0 then n := n + to_integer(NOSG_DST_OFFSET - NOSG_SRC_OFFSET) / FLIT_BYTES; end if;
+    rd_req("D1 readback", n, 64, 7, 0, true);
+    wait_all("D1 readback", 3000);
+    check_memory <= false;
+    verdict("D1", e0);
+
+    if DISJOINT and AXI_OT < 0 then
+      e0 := errors;
+      boot("D2 coincident read/write tails and early DONE");
+      hold_read <= true;
+      hold_write <= true;
+      issue_pair(0, 1, 512, 1);
+      acc_done <= '1';
+      tick(1);
+      acc_done <= '0';
+      for i in 0 to 300 loop
+        wait until rising_edge(clk);
+        exit when (bufdin_valid and bufdout_ready) = '1';
+      end loop;
+      if (bufdin_valid and bufdin_last and bufdout_ready) /= '1' then err("D2: missing held tails"); end if;
+      if bank(STATUS_REG)(STATUS_BIT_DONE) = '1' then err("D2: premature DONE"); end if;
+      hold_read <= false;
+      hold_write <= false;
+      wait_all("D2", 300);
+      if paired_tails /= 1 then err("D2: tails did not retire together"); end if;
+      if bank(STATUS_REG)(STATUS_BIT_DONE) /= '1' then err("D2: DONE missing after drain"); end if;
+      verdict("D2", e0);
+
+      e0 := errors;
+      boot("D3 write progresses while a fragmented read is stalled");
+      hold_read <= true;
+      m_bp <= true; w_bp <= true;
+      issue_pair(500, 550, 2000, 650);
+      for i in 0 to 8000 loop
+        wait until rising_edge(clk);
+        exit when w_flits_rx = 650;
+      end loop;
+      if w_flits_rx /= 650 or exp_rd /= 0 then err("D3: stalled reader blocked writer"); end if;
+      hold_read <= false;
+      a_bp <= true;
+      wait_all("D3", 10000);
+      m_bp <= false; w_bp <= false; a_bp <= false;
+      verdict("D3", e0);
+
+      e0 := errors;
+      boot("D4 read admission during a stalled write and software reset");
+      hold_write <= true;
+      wr_req("D4", 2048, 16);
+      for i in 0 to 300 loop
+        wait until rising_edge(clk);
+        exit when bufdout_ready = '1';
+      end loop;
+      if bufdout_ready /= '1' then err("D4: write packet did not open"); end if;
+      rd_req("D4", 8, 16, 4);
+      apb_write(CMD_REG, x"00000000");
+      tick(6);
+      if acc_soft_reset_seen = '1' then err("D4: premature reset"); end if;
+      hold_write <= false;
+      wait_all("D4", 3000);
+      if acc_soft_reset_seen /= '1' then err("D4: missing reset after drain"); end if;
+      start_run("D4 restart");
+      rd_req("D4 restart", 80, 2, 5);
+      wait_all("D4 restart", 1000);
+      verdict("D4", e0);
+
+      e0 := errors;
+      boot("D5 a read issues between packets of an older long write");
+      m_latency <= 4;
+      wr_req("D5", 2048, 600);
+      for i in 0 to 300 loop
+        wait until rising_edge(clk);
+        exit when w_flits_rx /= 0;
+      end loop;
+      if w_flits_rx = 0 then err("D5: write did not start"); end if;
+      rd_req("D5", 16, 8, 6);
+      for i in 0 to 1000 loop
+        wait until rising_edge(clk);
+        exit when exp_rd /= 0;
+      end loop;
+      if exp_rd = 0 or w_flits_rx >= 600 then err("D5: read waited for the entire write descriptor"); end if;
+      wait_all("D5", 5000);
+      verdict("D5", e0);
+    end if;
+
     if errors = 0 then
       report "TB PASSED: esp_acc_dma (scatter_gather = " & integer'image(SG) &
-        ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ")" severity note;
+        ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
     else
       report "TB FAILED: esp_acc_dma, " & integer'image(errors) & " errors (scatter_gather = " &
-        integer'image(SG) & ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ")" severity note;
+        integer'image(SG) & ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
     end if;
     done <= true;
     wait;

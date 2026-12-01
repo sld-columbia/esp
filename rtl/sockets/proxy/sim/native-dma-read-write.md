@@ -2,6 +2,45 @@
 
 Start with one non-coherent read and one independent write per accelerator. The functional milestone is a write packet making progress while read data is outstanding, including a cycle in which the accelerator transfers both payloads. ESP already has separate FIFOs for outgoing DMA requests on NoC6 and incoming replies on NoC4. Read requests and write packets still share one outgoing FIFO. [Accelerator tile queues](https://github.com/sld-columbia/esp/blob/927ae88a5ab7f14b90c113ddefc277803adaaae5/rtl/sockets/queues/acc_tile_q.vhd#L318-L370)
 
+## Stage 1 implementation and results
+
+For a native accelerator that guarantees disjoint physical read and write ranges during overlap, set `disjoint_dma="1"` on its accelerator XML element and regenerate the socket. The attribute defaults to false. The opt-in applies to every invocation of that accelerator. It adds no software register or accelerator port. P2P, coherent operations and page-table loading use the existing paths. The generator was exercised with the stock vecadd RTL metadata both with and without the attribute.
+
+The socket can grant one read and one write descriptor on the same edge. Each retains its address cursor, remaining length and transfer size. They share the original TLB RAM, translator and outgoing packet builder. Arbitration alternates eligible directions at packet boundaries, with a maximum of 256 data flits per ordinary disjoint packet and additional fragmentation at scatter-gather boundaries. An open write packet must be allowed to finish before another read header can use that FIFO. Independent return logic delivers read data under backpressure and can retire on the same edge as the write tail. The write slot retires when its final payload enters the outgoing FIFO. Software reset and DONE wait for the socket to drain the accepted work. A posted write may still be in flight at the memory target.
+
+The following are **simultaneous accelerator payload handshakes** for a 64-flit input and 64-flit output followed by output readback. The released AXI proxy drove a stateful AXI target through the test fixture. The fixture connected the socket and proxy with bounded FIFOs. The memory and accelerator shared a clock.
+
+| Memory endpoint | Addressing | Serialized socket | Disjoint socket |
+| --- | --- | ---: | ---: |
+| AXI proxy, multi-outstanding enabled | Scatter-gather | 0 cycles | 60 cycles |
+| AXI proxy, multi-outstanding enabled | Direct | 0 cycles | 55 cycles |
+
+The 22 Questa runs comprised two TLB runs and twenty native-socket runs, using both generated read depths (1 and 2), the two addressing modes, a directed packet responder, and the actual `noc2aximst` proxy. Coverage includes output readback with the memory switch off, same-cycle descriptor acceptance and retirement, stable last/tag/data under stalls, a writer finishing while its reader is stalled, early DONE, reset/restart with an open write packet, and service of a later read between packets of a 600-flit write. The disjoint path allows one outstanding read fragment at either configured depth. These were 64-bit CPU and DMA tests with 32-bit physical addresses. The fixture measures socket-level overlap. Application speedup, full-SoC routing and FPGA operation need separate measurements.
+
+To repeat the regressions, build the VC707 simulation work library from this branch, run `run_tlb_tb.sh <modelsim-directory>` and `run_dma_tb.sh <modelsim-directory>` from this directory, then repeat with the other value of `CONFIG_DMA_MAX_READS`. The AXI fixture selects the memory-proxy setting independently in each simulation.
+
+## Incremental hardware cost
+
+Run `vivado -mode batch -source <path-to-this-directory>/synth_dma_area.tcl -tclargs <vc707-build-directory> <output-directory>` with the generated SoCGen and SocketGen packages. The fixture exposes the native socket I/O, uses two fixed memory-tile destinations, 16 TLB entries, scatter-gather and a 10 ns clock. The comparison uses VC707 part `xc7vx485tffg1761-2`, a 64-bit DMA NoC and read depth one.
+
+Vivado 2023.2 reported the following for out-of-context socket synthesis.
+
+| Resource | Disjoint DMA off | Disjoint DMA on | Increment |
+| --- | ---: | ---: | ---: |
+| Slice LUTs | 7,068 | 7,550 | +482 (+6.8%) |
+| Slice registers | 4,926 | 5,068 | +142 (+2.9%) |
+| Block RAM tiles | 0 | 0 | 0 |
+| DSPs | 0 | 0 | 0 |
+
+Estimated setup slack at 10 ns went from +5.492 ns to +5.349 ns. The fixture exposes all socket ports and uses the default register masks. These are pre-placement figures for this configuration. Board-level frequency and application performance require implementation and workload measurements.
+
+## Stages 2 and 3
+
+| Stage | Contract and implementation | Evidence to collect before moving on |
+| --- | --- | --- |
+| 2. Multiple disjoint transactions | Add bounded descriptor queues and read credits. Preserve per-direction ordering, including writes, and define whether a write credit tracks socket injection or target completion. Keep the disjoint-range contract. | Fill and wrap every queue, stall one direction, return tagged reads in reverse order and combine same-cycle completion and allocation. Show that deeper queues increase measured in-flight transactions; compare useful bytes per cycle and area against stage 1 with the same clock and configuration. |
+| 3. Overlapping physical ranges | Define ordering at descriptor acceptance, including a tie-break for simultaneous commands. Preserve the order of conflicting translated fragments at the socket. At the AXI memory proxy, enforce RAW and WAR at the point where writes become visible and older reads capture data. Preserve WAW ordering. Start with conservative stalls and evaluate a physical-range scoreboard if false dependencies cost throughput. | Check partial overlaps, scatter-gather aliases, delayed AXI B responses, delayed read data and the final bytes in RAM. At equal queue depth, compare disjoint-only, conservative ordering and range tracking for LUTs, registers, BRAM, timing and throughput. Include separate results for disjoint, partially overlapping and fully overlapping streams. |
+
 ## Release and development baseline
 
 | Revision inspected on 2026-11-30 | Role |
@@ -13,7 +52,7 @@ Start with one non-coherent read and one independent write per accelerator. The 
 
 Develop and review on the feature branch and target upstream `dev` when ready. PR #348 followed that path and shipped in the release. It provides the transaction-ID protocol and memory-tile AXI read contexts. Eugenio’s later native-socket commit uses those facilities. The base release also includes Bambu HLS via PR #343, which gives the subsequent Bambu–SODA integration a shared starting point. [Release PR #350](https://github.com/sld-columbia/esp/pull/350) · [AXI DMA PR #348](https://github.com/sld-columbia/esp/pull/348) · [Native socket commit](https://github.com/EugenioMuscinelli/esp/commit/30e37ef7b09dc091576a988b132ac314227beed1) · [Bambu PR #343](https://github.com/sld-columbia/esp/pull/343)
 
-## What the prototype establishes
+## Findings on the original multiot socket
 
 The native socket has grant-time request latches, a separate read-response state machine, a FIFO for read issue order and a 256-flit reorder buffer for one early fragment. With scatter-gather and `CONFIG_DMA_MAX_READS = 2`, two ordinary non-coherent read fragments can be outstanding and data returns to the accelerator in issue order. Existing configuration files select depth one. The direct-address path uses ID zero and serializes reads. The optional accelerator XML attribute `multiot` adds read tag and last-beat ports. An existing accelerator can use ordered data without those ports. [Socket](https://github.com/EugenioMuscinelli/esp/blob/30e37ef7b09dc091576a988b132ac314227beed1/rtl/sockets/proxy/esp_acc_dma.vhd#L319-L355) · [TLB](https://github.com/EugenioMuscinelli/esp/blob/30e37ef7b09dc091576a988b132ac314227beed1/rtl/sockets/proxy/esp_acc_tlb.vhd#L205-L223)
 
@@ -36,7 +75,7 @@ Two additional socket-level simulations isolate the behavior that matters for th
 
 The second observation exposes a ready/valid issue on the optional tagged interface. Both the pass-through and reorder-buffer drain paths qualify the last marker with ready. Drive the marker from the offered beat and use the handshake to advance state. The existing scoreboard samples the marker only on acceptance. [Read response paths](https://github.com/EugenioMuscinelli/esp/blob/30e37ef7b09dc091576a988b132ac314227beed1/rtl/sockets/proxy/esp_acc_dma.vhd#L1488-L1551)
 
-## Changes required for concurrency
+## Original design assessment
 
 1. **Define admission and ordering.** Make simultaneous control requests legal and define the tie-break. Preserve order within each direction. For the first increment, opt in accelerators that can promise disjoint physical source and destination ranges for concurrent work. Keep dependent and in-place operations on ordered service. Transparent overlap for arbitrary accelerators would require enforcing hazards after translation, including aliases across scatter-gather entries. Document the ordering available to an accelerator with no tag ports.
 2. **Separate request state by direction.** The current arbiter checks `pending_dma_write` before a read and both `pending_dma_read` and `ot_read_count` before a write. The packet builder infers direction from `pending_dma_write`. The TLB has one fragment cursor and a shared outstanding count. Capture each accepted descriptor, size, address, remaining length and direction explicitly. A single translation RAM can serve both directions under fair arbitration. Hold each outbound packet’s owner through its tail, then arbitrate again. Bound service under sustained reads and long writes. [Admission logic](https://github.com/EugenioMuscinelli/esp/blob/30e37ef7b09dc091576a988b132ac314227beed1/rtl/sockets/proxy/esp_acc_dma.vhd#L1052-L1115) · [TLB state](https://github.com/EugenioMuscinelli/esp/blob/30e37ef7b09dc091576a988b132ac314227beed1/rtl/sockets/proxy/esp_acc_tlb.vhd#L400-L479)
@@ -44,7 +83,7 @@ The second observation exposes a ready/valid issue on the optional tagged interf
 4. **Preserve mode and lifecycle behavior.** Make read/write overlap independently selectable from the read depth and the memory tile’s `CONFIG_DMA_MULTI_OT_EN`. Start with ordinary non-coherent DMA. Use the existing ordered path for boot-time page-table fetch, LLC/recall, full coherence and P2P. Drain accepted work before DONE/IRQ or software reset, preserve existing flush behavior, and define progress when an accelerator stalls its read sink while waiting for a write grant. Audit size/endian conversion, tag and last stability, TLB invalidation and the existing write-fragment clamp. Verify the default path with existing generated accelerator wrappers.
 5. **Exercise real memory ordering.** With multi-outstanding enabled, the AXI proxy can process writes while read contexts remain live. New DMA read addresses wait for earlier posted writes to receive AXI B responses. With the switch off, the classic read path blocks while it sends its reply. Preserve the posted-write ordering rule and test both settings. Also exercise the AHB/SLM path on a supported configuration. Independent banks or memory tiles are the natural first demonstration. [Memory-tile request admission](https://github.com/sld-columbia/esp/blob/927ae88a5ab7f14b90c113ddefc277803adaaae5/rtl/sockets/proxy/noc2aximst.sv#L338-L355) · [AXI read issue](https://github.com/sld-columbia/esp/blob/927ae88a5ab7f14b90c113ddefc277803adaaae5/rtl/sockets/proxy/noc2aximst.sv#L625-L668)
 
-## Functional acceptance
+## Wider functional coverage
 
 - Extend the bench with independent request drivers and stateful backing memory. Require a write header to leave before the outstanding read returns, a read to make progress with a queued write at a legal packet boundary, and simultaneous accepted read and write payload beats. Force coincident tails and assert packet integrity, exact byte counts, per-direction ordering and stable data, tag and last under stalls.
 - Cover simultaneous request arrival, continuous traffic in either direction, independent backpressure, single-beat transfers, 255/256/257-flit limits, chunk crossings, reordered reads from two targets, ID wrap and mismatched read/write sizes. Include software reset and early accelerator DONE with each direction stalled, then run a second job with a distinct data pattern.

@@ -60,7 +60,8 @@ entity esp_acc_dma is
     exp_registers      : integer range 0 to 1                 := 0;  -- Not implemented
     scatter_gather     : integer range 0 to 1                 := 1;
     has_l2             : integer range 0 to 1                 := 1;
-    tlb_entries        : integer                              := 256);
+    tlb_entries        : integer                              := 256;
+    disjoint_dma       : boolean                              := false);
   port (
     rst           : in  std_ulogic;
     clk           : in  std_ulogic;
@@ -137,6 +138,40 @@ end esp_acc_dma;
 
 architecture rtl of esp_acc_dma is
 
+
+  -- One descriptor per direction for accelerators that opt into disjoint DMA.
+  -- The transmitter borrows the existing TLB for one fragment at a time.
+  type dma_descriptor is record
+    valid     : std_ulogic;
+    index     : unsigned(31 downto 0);
+    remaining : unsigned(31 downto 0);
+    size      : std_logic_vector(2 downto 0);
+  end record;
+  constant empty_descriptor : dma_descriptor :=
+    ('0', (others => '0'), (others => '0'), (others => '0'));
+  type disjoint_reply_state is (no_reply, expect_header, deliver_data);
+  signal read_desc, write_desc : dma_descriptor;
+  signal read_tag : std_logic_vector(DMA_ACC_TAG_WIDTH - 1 downto 0);
+  signal read_reply : disjoint_reply_state;
+  signal disjoint_busy, disjoint_mode, plain_requests : std_ulogic;
+  signal accept_read, accept_write, prefer_write : std_ulogic;
+  signal read_sent, read_retired, write_retired : std_ulogic;
+  signal issue_read, issue_write, legacy_rd_grant, legacy_wr_grant : std_ulogic;
+
+  -- A long write may occupy the shared request FIFO only until the next
+  -- packet boundary. Limit that interval even for physically contiguous DMA.
+  constant DISJOINT_PACKET_FLITS : positive := 256;
+  function packet_units(remaining : unsigned(31 downto 0)) return std_logic_vector is
+    variable limit : positive := DISJOINT_PACKET_FLITS;
+  begin
+    if scatter_gather = 0 then
+      limit := DISJOINT_PACKET_FLITS * (DMA_NOC_WIDTH / 32);
+    end if;
+    if remaining > limit then
+      return std_logic_vector(to_unsigned(limit, 32));
+    end if;
+    return std_logic_vector(remaining);
+  end function;
 
   signal read_length : std_logic_vector(31 downto 0);
 
@@ -321,7 +356,7 @@ architecture rtl of esp_acc_dma is
   signal rsp_state, rsp_next : rsp_fsm_type;
   signal rsp_tran_id : std_logic_vector(DMA_TRAN_ID_WIDTH - 1 downto 0);
 
-  -- Outstanding non-coherent DMA reads: configuration-selected (esp_global,
+  -- Read-only concurrency for the original socket path (esp_global,
   -- CONFIG_DMA_MAX_READS). 1 = classic single-outstanding behavior: reads
   -- are routed down the legacy blocking reply path and the response FSM,
   -- read-id FIFO and reorder buffer are constant-folded away.
@@ -456,6 +491,83 @@ begin  -- rtl
 
   read_length <= rd_length;
 
+  -- A dynamic P2P request waits for both ordinary DMA descriptors to drain.
+  -- Qualify the per-request sidebands with valid: idle ports are don't-care.
+  plain_requests <= '1' when disjoint_dma and tlb_entries /= 0 and coherence = ACC_COH_NONE
+    and bankreg(P2P_REG)(P2P_BIT_SRC_IS_P2P) = '0'
+    and bankreg(P2P_REG)(P2P_BIT_DST_IS_P2P) = '0'
+    and (rd_request = '0' or unsigned(rd_source) = 0)
+    and (wr_request = '0' or unsigned(wr_ndests) = 0) else '0';
+  disjoint_busy <= read_desc.valid or write_desc.valid;
+  disjoint_mode <= '1' when disjoint_busy = '1' or
+    (plain_requests = '1' and dma_state = running and tlb_req_ready = '1'
+     and pending_dma_read = '0' and pending_dma_write = '0' and ot_read_count = 0) else '0';
+
+  accept_read <= rd_request and not read_desc.valid when disjoint_mode = '1'
+    and plain_requests = '1' and bankreg(CMD_REG)(CMD_BIT_START) = '1'
+    and (pending_acc_done or acc_done) = '0' else '0';
+  accept_write <= wr_request and not write_desc.valid when disjoint_mode = '1'
+    and plain_requests = '1' and bankreg(CMD_REG)(CMD_BIT_START) = '1'
+    and (pending_acc_done or acc_done) = '0' else '0';
+  rd_grant <= accept_read when disjoint_mode = '1' else legacy_rd_grant;
+  wr_grant <= accept_write when disjoint_mode = '1' else legacy_wr_grant;
+
+  issue_read <= read_desc.valid when disjoint_mode = '1' and read_reply = no_reply else
+                '0' when disjoint_mode = '1' or (dma_state = running and plain_requests = '1') else rd_request;
+  issue_write <= write_desc.valid when disjoint_mode = '1' else
+                 '0' when dma_state = running and plain_requests = '1' else wr_request;
+
+  disjoint_descriptors: process (clk, rst)
+    variable fragment_units : unsigned(31 downto 0);
+  begin
+    if rst = '0' then
+      read_desc <= empty_descriptor;
+      write_desc <= empty_descriptor;
+      read_reply <= no_reply;
+      read_tag <= (others => '0');
+      prefer_write <= '0';
+    elsif rising_edge(clk) then
+      if accept_read = '1' then
+        read_desc <= ('1', unsigned(rd_index), unsigned(rd_length), rd_size);
+        read_tag <= rd_tag_in;
+      end if;
+      if accept_write = '1' then
+        write_desc <= ('1', unsigned(wr_index), unsigned(wr_length), wr_size);
+      end if;
+
+      if disjoint_mode = '1' and sample_flits = '1' then
+        if scatter_gather /= 0 then
+          fragment_units := shift_right(unsigned(dma_length), log2(DMA_NOC_WIDTH / 8));
+        else
+          fragment_units := shift_right(unsigned(dma_length), 2);
+        end if;
+        if dma_state = rd_handshake then
+          read_desc.index <= read_desc.index + fragment_units;
+          read_desc.remaining <= read_desc.remaining - fragment_units;
+          prefer_write <= '1';
+        elsif dma_state = wr_handshake then
+          write_desc.index <= write_desc.index + fragment_units;
+          write_desc.remaining <= write_desc.remaining - fragment_units;
+          prefer_write <= '0';
+        end if;
+      end if;
+      if read_sent = '1' then
+        read_reply <= expect_header;
+      elsif read_reply = expect_header and dma_rcv_empty_int = '0' then
+        read_reply <= deliver_data;
+      elsif read_retired = '1' then
+        read_reply <= no_reply;
+        if read_desc.remaining = 0 then
+          read_desc.valid <= '0';
+        end if;
+      end if;
+      if write_retired = '1' and write_desc.remaining = 0 then
+        write_desc.valid <= '0';
+      end if;
+    end if;
+  end process;
+
+
   -----------------------------------------------------------------------------
   -- IRQ packet
   -----------------------------------------------------------------------------
@@ -489,6 +601,7 @@ begin  -- rtl
         dst_is_p2p           => p2p_store,
         dma_tran_start       => dma_tran_start,
         dma_tran_header_sent => dma_tran_header_sent,
+        single_fragment      => disjoint_mode,
         dma_tran_done        => dma_tran_done,
         dma_tran_id          => dma_tran_id,
         dma_tran_done_id     => dma_tran_done_id,
@@ -548,13 +661,23 @@ begin  -- rtl
       -- the grant pulse cycle == the set edge of the handshaken flag
       -- (rd/wr_grant are output ports, unreadable in VHDL-93)
       if rd_handshaken = '0' and rd_handshaken_n = '1' then
-        rd_index_r  <= rd_index;
-        rd_length_r <= rd_length;
+        if disjoint_mode = '1' then
+          rd_index_r  <= std_logic_vector(read_desc.index);
+          rd_length_r <= packet_units(read_desc.remaining);
+        else
+          rd_index_r  <= rd_index;
+          rd_length_r <= rd_length;
+        end if;
         rd_tag_r    <= rd_tag_in;
       end if;
       if wr_handshaken = '0' and wr_handshaken_n = '1' then
-        wr_index_r  <= wr_index;
-        wr_length_r <= wr_length;
+        if disjoint_mode = '1' then
+          wr_index_r  <= std_logic_vector(write_desc.index);
+          wr_length_r <= packet_units(write_desc.remaining);
+        else
+          wr_index_r  <= wr_index;
+          wr_length_r <= wr_length;
+        end if;
       end if;
     end if;
   end process req_param_latch;
@@ -808,7 +931,16 @@ begin  -- rtl
       if clear_p2p_count = '1' then
         p2p_count <= conv_std_logic_vector(1, 32);
       end if;
-      if sample_rd = '1' then
+      if disjoint_mode = '1' and (sample_rd or sample_wr) = '1' then
+        p2p_load <= '0';
+        p2p_store <= '0';
+        source_r <= 0;
+        if sample_wr = '1' then
+          size_r <= write_desc.size;
+        else
+          size_r <= read_desc.size;
+        end if;
+      elsif sample_rd = '1' then
         size_r <= rd_size;
         source_r <= to_integer(unsigned(rd_source));
         if rd_source = conv_std_logic_vector(0, 6) then
@@ -883,7 +1015,8 @@ begin  -- rtl
                           rsp_tran_id, dma_tran_id_r,
                           acc_tag_lookup_result, acc_req_last_lookup,
                           rd_handshaken, wr_handshaken,
-                          rd_source, tlb_req_ready, read_size_fifo,
+                          rd_source, tlb_req_ready, read_size_fifo, disjoint_mode, disjoint_busy,
+                          issue_read, issue_write, prefer_write, read_reply, read_desc, read_tag,
                           acc_tag_from_tlb, acc_req_last_from_tlb)
     variable payload_data : dma_noc_flit_type;
     variable preamble : noc_preamble_type;
@@ -984,7 +1117,10 @@ begin  -- rtl
     -- Default accelerator inputs
     acc_rst_next <= rst;
     conf_done <= '0';
-    rd_grant <= '0';
+    legacy_rd_grant <= '0';
+    read_sent <= '0';
+    read_retired <= '0';
+    write_retired <= '0';
     -- Default: clear handshaken flags. They are only relevant inside
     -- rd_handshake / wr_handshake states.
     rd_handshaken_n <= '0';
@@ -994,7 +1130,7 @@ begin  -- rtl
     bufdin_tag <= (others => '0');
     bufdin_last <= '0';
     acc_tag_lookup_id <= rsp_tran_id;  -- default: look up current response's tag
-    wr_grant <= '0';
+    legacy_wr_grant <= '0';
     bufdout_ready <= '0';
 
     clear_acc_done <= '0';
@@ -1062,8 +1198,8 @@ begin  -- rtl
         --    reset the FSM and the accelerator by writing a 0 to the command
         --    register (goto wait_for_completion).
         -- 4) If there is a rd_request, a read transaction is initiated.
-        -- 5) If there a wr_request, a write transaction is initiated. Read has
-        --    priority over write regardless of P2P configuration.
+        -- 5) If there is a write request, initiate a write. The disjoint
+        --    scheduler alternates directions when both have a fragment ready.
         -- Priority 1: dispatch pending fragments from TLB (scatter-gather)
         if dma_tran_start = '1' and scatter_gather /= 0 then
           -- Stall if too many outstanding reads
@@ -1081,12 +1217,12 @@ begin  -- rtl
         -- progress. A read in flight would otherwise be delivered to an
         -- accelerator that has just been reset. While waiting, no new
         -- request is accepted.
-        elsif bankreg(CMD_REG)(CMD_BIT_LAST downto 0) = zero(CMD_BIT_LAST downto 0) then
+        elsif bankreg(CMD_REG)(CMD_BIT_LAST downto 0) = zero(CMD_BIT_LAST downto 0) and disjoint_busy = '0' then
           if pending_dma_read = '0' and pending_dma_write = '0' and ot_read_count = 0 then
             dma_next <= reset;
           end if;
         -- Priority 3: accelerator done (only when no outstanding DMA)
-        elsif pending_acc_done = '1' and pending_dma_read = '0' and pending_dma_write = '0'
+        elsif disjoint_busy = '0' and pending_acc_done = '1' and pending_dma_read = '0' and pending_dma_write = '0'
           and ot_read_count = 0 then
           if coherence = ACC_COH_FULL then
             flush <= '1';
@@ -1097,18 +1233,24 @@ begin  -- rtl
             sample_status <= '1';
             dma_next <= wait_for_completion;
           end if;
+        -- Let the shared translator retire the previous fragment before
+        -- arbitrating. Otherwise a lingering pending-write flag can mask
+        -- the preferred read for a cycle, letting another write cut ahead.
+        elsif disjoint_mode = '1' and (pending_dma_read or pending_dma_write) = '1' then
+          null;
         -- Priority 4: new read request (allowed even with reads outstanding).
         -- A request is accepted only when the TLB can sample it, i.e. every
         -- fragment of the previous request has been dispatched: a grant
         -- issued earlier would be lost when the next fragment is dispatched.
         -- A P2P read uses the blocking reply path, which shares the receive
         -- queue with the response FSM: it waits for outstanding reads.
-        elsif rd_request = '1' and pending_dma_write = '0' and tlb_req_ready = '1'
+        elsif issue_read = '1' and not (disjoint_mode = '1' and prefer_write = '1' and issue_write = '1')
+          and pending_dma_write = '0' and tlb_req_ready = '1'
           and not (rd_is_p2p = '1' and ot_read_count /= 0) then
           sample_rd <= '1';
           dma_next <= rd_handshake;
-        -- Priority 5: new write request (blocked while reads outstanding)
-        elsif wr_request = '1' and pending_dma_read = '0' and ot_read_count = 0
+        -- The legacy request path must drain outstanding reads before a write.
+        elsif issue_write = '1' and pending_dma_read = '0' and ot_read_count = 0
           and tlb_req_ready = '1' then
           sample_wr <= '1';
           dma_next <= wr_handshake;
@@ -1153,14 +1295,14 @@ begin  -- rtl
           -- This avoids phantom grants when an accelerator (running in
           -- multi-outstanding/concurrent mode) re-asserts rd_request before
           -- the previous request has been dispatched to the TLB.
-          if rd_request = '1' and rd_handshaken = '0' then
-            rd_grant <= '1';
+          if issue_read = '1' and rd_handshaken = '0' then
+            legacy_rd_grant <= '1';
             rd_handshaken_n <= '1';
           end if;
           -- Once the grant pulse has been issued (or the accelerator dropped
           -- rd_request, matching the legacy single-outstanding protocol), wait
           -- for the TLB to be ready, then dispatch.
-          if rd_handshaken = '1' or rd_request = '0' then
+          if rd_handshaken = '1' or issue_read = '0' then
             if dma_tran_start = '1' and scatter_gather /= 0 then
               -- Stall if too many outstanding reads
               if ot_read_count >= MAX_DMA_READS then
@@ -1201,11 +1343,11 @@ begin  -- rtl
         -- Same single-pulse grant strategy as rd_handshake (see comment there).
         wr_handshaken_n <= wr_handshaken;
         if dma_snd_full_int = '0' or coherence = ACC_COH_FULL then
-          if wr_request = '1' and wr_handshaken = '0' then
-            wr_grant <= '1';
+          if issue_write = '1' and wr_handshaken = '0' then
+            legacy_wr_grant <= '1';
             wr_handshaken_n <= '1';
           end if;
-          if wr_handshaken = '1' or wr_request = '0' then
+          if wr_handshaken = '1' or issue_write = '0' then
             if dma_tran_start = '1' and scatter_gather /= 0 then
               sample_flits <= '1';
               wr_handshaken_n <= '0';
@@ -1272,7 +1414,7 @@ begin  -- rtl
           dma_snd_wrreq_int <= '1';
           dma_tran_header_sent <= '1';
           -- Track outstanding non-coherent DMA reads (not page table fetch, not P2P)
-          if (msg = DMA_TO_DEV) and tlb_empty = '0' and MAX_DMA_READS > 1 then
+          if disjoint_mode = '0' and (msg = DMA_TO_DEV) and tlb_empty = '0' and MAX_DMA_READS > 1 then
             inc_ot_read <= '1';
             read_id_fifo_push <= '1';
           end if;
@@ -1316,6 +1458,12 @@ begin  -- rtl
             -- In case of a write, length is not the tail!
             dma_snd_data_in_int(DMA_NOC_FLIT_SIZE - 1 downto DMA_NOC_FLIT_SIZE - PREAMBLE_WIDTH) <= PREAMBLE_BODY;
             dma_next <= request_data;
+          elsif disjoint_mode = '1' and msg = DMA_TO_DEV then
+            -- Release the translator on injection. The read descriptor owns
+            -- the response until the accelerator accepts its final beat.
+            dma_tran_done <= '1';
+            read_sent <= '1';
+            dma_next <= running;
           elsif tlb_empty = '0' and msg = DMA_TO_DEV and MAX_DMA_READS > 1 then
             -- Non-coherent DMA read: response FSM handles the response
             dma_next <= running;
@@ -1367,6 +1515,7 @@ begin  -- rtl
 	        clear_burst_count_mcast <= '1';
 	      end if;
               clear_burst_count <= '1';
+              write_retired <= disjoint_mode;
               dma_tran_done <= '1';
               dma_next <= running;
             -- the amount request by the consumer has been sent, but the accelerator burst is not complete
@@ -1465,11 +1614,26 @@ begin  -- rtl
     rcv_p2p_length_in <= p2p_length_v;
 
     ---------------------------------------------------------------------------
-    -- Response FSM: handles non-coherent DMA read responses concurrently
-    -- with the main FSM. Uses VHDL last-assignment-wins to override
-    -- dma_rcv_rdreq_int, bufdin_valid, bufdin_data, dma_tran_done,
-    -- dma_tran_done_id when active.
+    -- Read returns on the disjoint and multi-read paths are mutually
+    -- exclusive. Each owns the input FIFO until its response drains.
     ---------------------------------------------------------------------------
+    -- The read return and write injection can retire on the same edge.
+    if read_reply = expect_header and dma_rcv_empty_int = '0' then
+      dma_rcv_rdreq_int <= '1';
+    elsif read_reply = deliver_data and dma_rcv_empty_int = '0' then
+      bufdin_valid <= '1';
+      bufdin_data <= fix_endian(dma_rcv_data_out_int(DMA_NOC_WIDTH - 1 downto 0), read_desc.size);
+      bufdin_tag <= read_tag;
+      read_burst <= '1';
+      burst <= '1';
+      dma_rcv_rdreq_int <= bufdin_ready;
+      if preamble = PREAMBLE_TAIL then
+        if read_desc.remaining = 0 then
+          bufdin_last <= '1';
+        end if;
+        read_retired <= bufdin_ready;
+      end if;
+    end if;
     case rsp_state is
       when rsp_idle =>
         if dma_rcv_empty_int = '0' and ot_read_count > 0 then
@@ -1492,10 +1656,12 @@ begin  -- rtl
           bufdin_data <= fix_endian(dma_rcv_data_out_int(DMA_NOC_WIDTH - 1 downto 0), rsp_size);
           bufdin_valid <= '1';
           bufdin_tag <= acc_tag_lookup_result;
+          if preamble = PREAMBLE_TAIL then
+            bufdin_last <= acc_req_last_lookup;
+          end if;
           if bufdin_ready = '1' then
             dma_rcv_rdreq_int <= '1';
             if preamble = PREAMBLE_TAIL then
-              bufdin_last <= acc_req_last_lookup;
               dma_tran_done <= '1';
               dma_tran_done_id <= rsp_tran_id;
               dec_ot_read <= '1';
@@ -1539,10 +1705,12 @@ begin  -- rtl
         bufdin_data <= fix_endian(rob_data(to_integer(rob_rd_ptr)), rsp_size);
         bufdin_valid <= '1';
         bufdin_tag <= acc_tag_lookup_result;
+        if rob_rd_ptr + 1 = rob_wr_ptr then
+          bufdin_last <= acc_req_last_lookup;
+        end if;
         if bufdin_ready = '1' then
           if rob_rd_ptr + 1 = rob_wr_ptr then
             -- Last word from ROB
-            bufdin_last <= acc_req_last_lookup;
             dma_tran_done <= '1';
             dma_tran_done_id <= rob_tran_id;
             dec_ot_read <= '1';
