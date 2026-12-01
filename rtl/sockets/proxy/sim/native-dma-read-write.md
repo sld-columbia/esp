@@ -71,6 +71,36 @@ Estimated setup slack at 10 ns went from +5.492 ns to +5.349 ns. The fixture exp
 
 With the LLC enabled at depth one, the current socket uses 7,493 slice LUTs and 4,926 registers with disjoint DMA off, and 8,006 LUTs and 5,069 registers with it on. The increment is 513 LUTs (6.8%) and 143 registers (2.9%). Both runs used zero BRAM and DSPs. Estimated setup slack was +5.991 ns and +6.023 ns respectively. The synthesis top includes the socket and its TLB. The private-L2 bridge and the memory tile sit outside this measurement.
 
+## Split request issue at one descriptor per direction
+
+The checkpoint `native-dma/split-issue` uses RTL commit `c4256cf3a`. Set both `disjoint_dma="1"` and `split_dma_issue="1"` on the native accelerator XML element and regenerate the socket. Omitting the second attribute selects the stage 1 shared issue controller. No software changes are required.
+
+The read and write issue FSMs arbitrate for one translator. Once the socket captures the current fragment in its packet registers, it releases the translator. The other FSM can translate its descriptor while the first transmits or waits for the FIFO, private cache or accelerator. The next result waits in the translator until the outgoing packet registers are free. A packet retains the output through its last flit. Read retirement still follows the final accepted return beat. Write retirement still follows the last accepted write beat. Overlapping physical ranges require the ordered path.
+
+D6 opens a 64-flit write packet, stalls its producer, submits a disjoint read and then releases the writer. The test checks packet order, payload delivery and the edge-to-edge interval from the accepted write tail to the accepted read header. With scatter-gather that interval fell from 9 cycles to 2. With direct addressing it fell from 4 to 2. Both read-depth builds passed.
+
+D1 submits 64 input and 64 output flits and then reads back the output. The cycle window begins before request acceptance and ends when the scoreboard observes both streams complete. It excludes the subsequent readback. Write completion for this window is measured at the AXI write-data interface on the AXI fixture and at the socket data handshake on the cache fixtures. All pairs below use the same backend, seed, workload and harness.
+
+| D1 endpoint, depth 1 | Addressing | Shared issue cycles | Split issue cycles |
+| --- | --- | ---: | ---: |
+| Uncached AXI proxy, multi-outstanding enabled | Scatter-gather | 90 | 89 |
+| Uncached AXI proxy, multi-outstanding enabled | Direct | 86 | 85 |
+| MESI LLC or recall | Scatter-gather | 557 | 554 |
+| MESI full with private L2 | Direct | 1,130 | 1,131 |
+| Spandex LLC or recall | Scatter-gather | 718 | 718 |
+| Spandex full with private L2 | Scatter-gather | 1,302 | 1,292 |
+
+The local kit includes the complete cycle and overlap tables. Each variant passed 134 Questa runs across both configured read depths, direct and scatter-gather addressing, all four coherence settings, MESI, Spandex and the full-to-recall fallback. The three variants were the original stage 1 RTL, the new revision with the split disabled and the new revision with it enabled. The historical bench adapter removes the extra generic association from the DUT instantiation. The same stimuli and scoreboards apply to all three. The four native XML combinations were also exercised through SocketGen.
+
+The VC707 socket-plus-TLB synthesis uses Vivado 2023.2, read depth one, scatter-gather and a 10 ns clock. All rows below enable disjoint DMA. The historical RTL and the shared controller on the new revision have different synthesis mappings. Use the within-revision delta to estimate the incremental split and the historical columns to recover the change a user would see between tags.
+
+| Configuration | Stage 1 LUT / FF | New revision, shared LUT / FF | New revision, split LUT / FF | Split increment on new revision | Estimated WNS, shared → split |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LLC disabled | 7,293 / 5,058 | 7,474 / 5,058 | 7,829 / 5,065 | +355 LUT, +7 FF | +5.325 → +5.642 ns |
+| LLC enabled | 8,006 / 5,069 | 7,558 / 5,069 | 7,626 / 5,076 | +68 LUT, +7 FF | +6.037 → +6.085 ns |
+
+Every row used zero BRAM and DSPs. These are pre-placement estimates at socket scope. The targeted handoff improves in both addressing modes. The balanced transfer shows smaller gains that depend on the downstream endpoint, including a one-cycle regression on MESI full/direct. Leave split issue selectable for the queued-read comparison. Hold its setting fixed when varying queue depth.
+
 ## Recoverable implementations and comparison protocol
 
 Use one cumulative feature branch per implementation step. Cut each branch from the preceding accepted checkpoint. Give every accepted RTL revision an annotated tag. Keep tags at their original commits and pin dependent repositories through their ESP gitlinks. Use a separate commit for measurements so a report edit does not change the hardware reference. The stage 1 checkpoint includes its report, and its RTL matches `8cd731442`.
@@ -83,8 +113,9 @@ Use one cumulative feature branch per implementation step. Cut each branch from 
 | `native-dma/duplex-none` | `e672028b1` | One disjoint read and one write on the uncached path |
 | `native-dma/duplex-mesi` | `3b2ffd1da` | One read and one write across the four runtime modes with MESI |
 | `native-dma/stage1` | `4f64639c9` | Verified stage 1 with MESI and Spandex, pinning companion `0eb176cc9` |
+| `native-dma/split-issue` | RTL `c4256cf3a` | Independent read and write issue FSMs, one disjoint descriptor per direction |
 
-The local recovery kit is in the sibling directory `esp-native-dma-checkpoints/stage1`. It contains Git bundles for ESP, both cache repositories and the Stratus headers, a full-SHA checkpoint manifest, generated simulation inputs and the Spandex RTL used in validation, logs and the two socket area report pairs. Run its `restore.sh <tag> <new-directory>` to recover a version with the matching cache sources. Run its `replay.sh` to rebuild the native regressions from that checkout. Each run gets its own output directory. For development, create a branch at the selected tag. For the next step this could be `git switch -c feature/native-dma-queued-reads native-dma/stage1`.
+The local recovery kit is in the sibling directory `esp-native-dma-checkpoints/stage1`. It contains Git bundles for ESP, both cache repositories and the Stratus headers, a full-SHA checkpoint manifest, generated simulation inputs and the Spandex RTL used in validation, logs and the two socket area report pairs. Run its `restore.sh <tag> <new-directory>` to recover a version with the matching cache sources. Run its `replay.sh` to rebuild the native regressions from that checkout. Each run gets its own output directory. The split checkpoint has its own offline kit in `esp-native-dma-checkpoints/split-issue`, with both tagged source trees, the matched test harness, the raw reports and the paired measurements. Branch queued-read work from `native-dma/split-issue` so either issue controller remains selectable.
 
 ### Isolating each hardware change
 
