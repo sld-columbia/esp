@@ -283,6 +283,7 @@ begin
     -- Private cache
     l2_acc_wrapper_1: l2_acc_wrapper
       generic map (
+        -- <<disjoint_dma>>
         tech          => tech,
         sets          => sets,
         ways          => ways,

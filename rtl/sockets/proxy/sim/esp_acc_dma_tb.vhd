@@ -59,6 +59,8 @@ entity esp_acc_dma_tb is
   generic (
     SG : integer range 0 to 1 := 1;
     DISJOINT : boolean := false;
+    COH_MODE : natural range ACC_COH_NONE to ACC_COH_FULL := ACC_COH_NONE;
+    PRIVATE_L2 : boolean := true;
     -- -1 uses the directed packet model. 0/1 selects the real AXI proxy
     -- with its memory-tile multiple-outstanding option disabled/enabled.
     AXI_OT : integer range -1 to 1 := -1);
@@ -168,8 +170,11 @@ architecture tb of esp_acc_dma_tb is
   signal w_bp      : boolean := false;  -- random bufdout_valid
 
   signal hold_read, hold_write : boolean := false;
+  signal align_read : boolean := false;
+  signal reader_ready : std_ulogic;
   signal check_memory : boolean := false;
   signal overlap_cycles, paired_tails : natural := 0;
+  signal write_during_read, read_during_write : boolean := false;
 
   -- A 64-flit output buffer that can also be read back. With scatter-gather,
   -- virtual index 512 starts the second page, on the other memory tile.
@@ -223,6 +228,27 @@ architecture tb of esp_acc_dma_tb is
       write_beat           : out std_logic
     );
   end component;
+  component dma_cache_test_memory is
+    generic (private_l2, disjoint_dma : boolean);
+    port (clk, rst, rd_cmd, wr_cmd : in std_ulogic;
+      length, address : in addr_t; cmd_ready : out std_ulogic;
+      l2_send, l2_pop, llc_send, llc_pop : in std_ulogic;
+      l2_tx, llc_tx : in dma_noc_flit_type;
+      l2_full, l2_empty, llc_full, llc_empty : out std_ulogic;
+      l2_rx, llc_rx : out dma_noc_flit_type;
+      flush : in std_ulogic; flushed : out std_ulogic);
+  end component;
+  constant VIA_L2 : boolean := COH_MODE = ACC_COH_FULL and PRIVATE_L2;
+  signal use_l2 : boolean;
+  signal l2_full, l2_empty, coherent_empty, coherent_full : std_ulogic;
+  signal l2_rx : dma_noc_flit_type;
+  signal cache_read, cache_write, cache_ready, cache_flush, flushed : std_ulogic;
+  signal cache_length, cache_address : addr_t;
+  signal llc_send, llc_pop : std_ulogic;
+  signal cache_rx, llc_tx, plain_tx : dma_noc_flit_type;
+  signal plain_pop, plain_send : std_ulogic;
+  signal socket_rx : dma_noc_flit_type;
+  signal socket_empty, socket_full, llc_empty, llc_full : std_ulogic;
   signal axi_write_beat, axi_full, model_full : std_logic;
 
   -- The accelerator model is idle between a software reset and the next start
@@ -247,7 +273,7 @@ begin
       pindex         => 0,
       devid          => 16#075#,
       scatter_gather => SG,
-      has_l2         => 0,
+      has_l2         => boolean'pos(PRIVATE_L2 and COH_MODE /= ACC_COH_NONE),
       tlb_entries    => TLB_ENTRIES)
     port map (
       rst                          => rst,
@@ -285,27 +311,27 @@ begin
       bufdout_data                 => bufdout_data,
       bufdout_valid                => bufdout_valid,
       acc_done                     => acc_done,
-      flush                        => open,
-      acc_flush_done               => '0',
+      flush                        => cache_flush,
+      acc_flush_done               => flushed,
       mon_dvfs                     => open,
       acc_activity                 => open,
-      coherent_dma_read            => open,
-      coherent_dma_write           => open,
-      coherent_dma_length          => open,
-      coherent_dma_address         => open,
-      coherent_dma_ready           => '0',
-      llc_coherent_dma_rcv_rdreq   => open,
-      llc_coherent_dma_rcv_data_out => (others => '0'),
-      llc_coherent_dma_rcv_empty   => '1',
-      llc_coherent_dma_snd_wrreq   => open,
-      llc_coherent_dma_snd_data_in => open,
-      llc_coherent_dma_snd_full    => '0',
-      dma_rcv_rdreq                => dma_rcv_rdreq,
-      dma_rcv_data_out             => dma_rcv_data_out,
-      dma_rcv_empty                => dma_rcv_empty,
-      dma_snd_wrreq                => dma_snd_wrreq,
-      dma_snd_data_in              => dma_snd_data_in,
-      dma_snd_full                 => dma_snd_full,
+      coherent_dma_read            => cache_read,
+      coherent_dma_write           => cache_write,
+      coherent_dma_length          => cache_length,
+      coherent_dma_address         => cache_address,
+      coherent_dma_ready           => cache_ready,
+      llc_coherent_dma_rcv_rdreq   => llc_pop,
+      llc_coherent_dma_rcv_data_out => cache_rx,
+      llc_coherent_dma_rcv_empty   => llc_empty,
+      llc_coherent_dma_snd_wrreq   => llc_send,
+      llc_coherent_dma_snd_data_in => llc_tx,
+      llc_coherent_dma_snd_full    => llc_full,
+      dma_rcv_rdreq                => plain_pop,
+      dma_rcv_data_out             => socket_rx,
+      dma_rcv_empty                => socket_empty,
+      dma_snd_wrreq                => plain_send,
+      dma_snd_data_in              => plain_tx,
+      dma_snd_full                 => socket_full,
       interrupt_wrreq              => open,
       interrupt_data_in            => open,
       interrupt_full               => '0');
@@ -315,6 +341,38 @@ begin
   -- plane and answers reads (page table, memory, P2P source) on the receive
   -- queue. Write bursts are checked against the address-derived pattern.
   -----------------------------------------------------------------------------
+  use_l2 <= COH_MODE /= ACC_COH_NONE and PRIVATE_L2 and
+            unsigned(bank(COHERENCE_REG)(1 downto 0)) = ACC_COH_FULL;
+  socket_rx <= l2_rx when use_l2 else dma_rcv_data_out;
+  socket_empty <= l2_empty when use_l2 else dma_rcv_empty;
+  socket_full <= l2_full when use_l2 else dma_snd_full;
+  llc_empty <= coherent_empty when COH_MODE /= ACC_COH_NONE else '1';
+  llc_full <= coherent_full when COH_MODE /= ACC_COH_NONE else '0';
+  dma_rcv_rdreq <= plain_pop;
+  dma_snd_wrreq <= plain_send;
+  dma_snd_data_in <= plain_tx;
+
+  coherent_memory: if COH_MODE /= ACC_COH_NONE generate
+    mem: dma_cache_test_memory generic map (PRIVATE_L2, DISJOINT)
+      port map (clk, rst, cache_read, cache_write, cache_length, cache_address, cache_ready,
+        plain_send, plain_pop, llc_send, llc_pop, plain_tx, llc_tx,
+        l2_full, l2_empty, coherent_full, coherent_empty, l2_rx, cache_rx, cache_flush, flushed);
+    monitor: process(clk)
+    begin
+      if rising_edge(clk) and rst = '1' then
+        if bufdout_valid = '1' and bufdout_ready = '1' then
+          w_flits_rx := w_flits_rx + 1;
+        end if;
+        if not use_l2 then
+          assert (plain_send or plain_pop or cache_read or cache_write) = '0'
+            report "coherent DMA used the wrong port" severity failure;
+        else
+          assert (llc_send or llc_pop) = '0'
+            report "private L2 traffic leaked to LLC DMA" severity failure;
+        end if;
+      end if;
+    end process;
+  end generate;
   dma_snd_full <= axi_full when AXI_OT >= 0 else model_full;
   axi_memory: if AXI_OT >= 0 generate
 
@@ -331,7 +389,7 @@ begin
     end process;
   end generate;
 
-  directed_memory: if AXI_OT < 0 generate
+  directed_memory: if AXI_OT < 0 and COH_MODE = ACC_COH_NONE generate
   mem_model : process (clk)
     constant PMAX : integer := 256;
     type pk_t is (k_read, k_pt, k_p2p);
@@ -548,6 +606,8 @@ begin
   end process mem_model;
   end generate;
 
+  bufdin_ready <= bufdout_ready and bufdout_valid when align_read else reader_ready;
+
   -- Back-pressure generators and accelerator-side channels
   channels : process (clk)
     variable lfsr : unsigned(15 downto 0) := x"ACE1";
@@ -571,13 +631,13 @@ begin
       end if;
 
       if acc_soft_reset_seen = '1' or (rst = '1' and acc_rst = '0') then
-        bufdin_ready <= '0';
+        reader_ready <= '0';
       elsif hold_read then
-        bufdin_ready <= '0';
+        reader_ready <= '0';
       elsif a_bp then
-        bufdin_ready <= lfsr(7);
+        reader_ready <= lfsr(7);
       else
-        bufdin_ready <= '1';
+        reader_ready <= '1';
       end if;
 
       -- write data source
@@ -607,6 +667,8 @@ begin
         stalled := false;
         overlap_cycles <= 0;
         paired_tails <= 0;
+        write_during_read <= false;
+        read_during_write <= false;
       else
         if stalled and (bufdin_valid /= '1' or bufdin_data /= held_data or
                         bufdin_tag /= held_tag or bufdin_last /= held_last) then
@@ -616,6 +678,12 @@ begin
         held_data := bufdin_data;
         held_tag := bufdin_tag;
         held_last := bufdin_last;
+        if (bufdout_valid and bufdout_ready) = '1' and exp_rd < exp_wr then
+          write_during_read <= true;
+        end if;
+        if (bufdin_valid and bufdin_ready) = '1' and w_flits_rx < w_flits_exp then
+          read_during_write <= true;
+        end if;
         if (bufdin_valid and bufdin_ready and bufdout_valid and bufdout_ready) = '1' then
           overlap_cycles <= overlap_cycles + 1;
           if bufdin_last = '1' and get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_snd_data_in) = PREAMBLE_TAIL then
@@ -713,8 +781,12 @@ begin
       stat_max_ot := 0;
       tb_flush <= '0';
       rst <= '1';
+      -- The RTL caches initialize every set/way following reset.
+      if COH_MODE /= ACC_COH_NONE then
+        tick(CFG_LLC_SETS * CFG_LLC_WAYS + CFG_ACC_L2_SETS * CFG_ACC_L2_WAYS + 32);
+      end if;
       tick(3);
-      apb_write(COHERENCE_REG, x"00000000");
+      apb_write(COHERENCE_REG, std_logic_vector(to_unsigned(COH_MODE, 32)));
       apb_write(P2P_REG, x"00000000");
       if SG = 1 then
         apb_write(PT_NCHUNK_REG, std_logic_vector(to_unsigned(NCHUNK, 32)));
@@ -872,6 +944,20 @@ begin
       end if;
     end verdict;
 
+    procedure wait_done (name : string; signal_done : boolean := true) is
+    begin
+      if signal_done then
+        acc_done <= '1';
+        tick(1);
+        acc_done <= '0';
+      end if;
+      for i in 0 to 100000 loop
+        wait until rising_edge(clk);
+        exit when bank(STATUS_REG)(STATUS_BIT_DONE) = '1';
+      end loop;
+      if bank(STATUS_REG)(STATUS_BIT_DONE) /= '1' then err(name & ": DONE missing"); end if;
+    end wait_done;
+
     -- Software reset: must be taken only once nothing is in flight
     procedure soft_reset (name : string) is
       variable k : integer := 0;
@@ -910,7 +996,7 @@ begin
     report "esp_acc_dma_tb: scatter_gather = " & integer'image(SG) &
       ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) severity note;
 
-    if SG = 1 and AXI_OT < 0 then
+    if SG = 1 and AXI_OT < 0 and COH_MODE = ACC_COH_NONE then
       -------------------------------------------------------------------------
       e0 := errors;
       m_latency <= 20; m_swap <= false; m_bp <= false; a_bp <= false; w_bp <= false;
@@ -1039,7 +1125,7 @@ begin
       wait_all("T8", 5000);
       verdict("T8", e0);
 
-    elsif SG = 0 and AXI_OT < 0 then
+    elsif SG = 0 and AXI_OT < 0 and COH_MODE = ACC_COH_NONE then
       -------------------------------------------------------------------------
       e0 := errors;
       m_latency <= 20;
@@ -1077,10 +1163,13 @@ begin
       wr_req("D1", 512, 64);
     end if;
     wait_all("D1", 3000);
-    if DISJOINT and AXI_OT /= 0 and overlap_cycles = 0 then
+    if DISJOINT and not VIA_L2 and AXI_OT /= 0 and overlap_cycles = 0 then
       err("D1: serialized payloads");
     elsif not DISJOINT and overlap_cycles /= 0 then
       err("D1: legacy socket unexpectedly overlapped");
+    end if;
+    if DISJOINT and VIA_L2 and not (write_during_read and read_during_write) then
+      err("D1: private-cache input and output transfers did not interleave");
     end if;
     report "D1 simultaneous payload cycles = " & integer'image(overlap_cycles);
     n := 512;
@@ -1090,7 +1179,116 @@ begin
     check_memory <= false;
     verdict("D1", e0);
 
-    if DISJOINT and AXI_OT < 0 then
+    if COH_MODE /= ACC_COH_NONE then
+      if DISJOINT then
+        e0 := errors;
+        -- Align an offered read beat with a writer transfer. A cold L2 can
+        -- interleave both streams without coincident beats on a free-running sink.
+        hold_write <= true;
+        n := overlap_cycles;
+        align_read <= true;
+        rd_req("C0", 4, 1, 3);
+        for i in 0 to 4000 loop
+          wait until rising_edge(clk);
+          exit when bufdin_valid = '1';
+        end loop;
+        if bufdin_valid /= '1' then err("C0: read was never offered"); end if;
+        wr_req("C0", 1024, 32);
+        hold_write <= false;
+        wait_all("C0 aligned transfer", 5000);
+        align_read <= false;
+        if overlap_cycles = n then err("C0: no simultaneous payload transfer"); end if;
+        verdict("C0 simultaneous coherent payload", e0);
+
+        e0 := errors;
+        hold_read <= true;
+        rd_req("C2", 1400, 128, 3);
+        for i in 0 to 4000 loop
+          wait until rising_edge(clk);
+          exit when bufdin_valid = '1';
+        end loop;
+        if bufdin_valid /= '1' then err("C2: read was never offered"); end if;
+        wr_req("C2", 2400, 96);
+        acc_done <= '1';
+        tick(1);
+        acc_done <= '0';
+        for i in 0 to 30000 loop
+          wait until rising_edge(clk);
+          exit when w_flits_rx = w_flits_exp;
+        end loop;
+        if exp_rd = exp_wr or w_flits_rx /= w_flits_exp then err("C2 stalled reader blocked writer"); end if;
+        if bank(STATUS_REG)(STATUS_BIT_DONE) = '1' then err("C2 premature DONE"); end if;
+        hold_read <= false;
+        wait_all("C2 drain", 10000);
+        wait_done("C2", false);
+        soft_reset("C2 reset");
+        start_run("C2 restart");
+        verdict("C2 independent writer and early DONE", e0);
+      end if;
+      -- Exercise initial offsets, page splits, cache-line sharing by disjoint
+      -- words, read backpressure, and completion through the real cache path.
+      e0 := errors;
+      a_bp <= true; w_bp <= true;
+      if DISJOINT then
+        issue_pair(1535, 263, 2049, 271);
+      else
+        rd_req("C1", 1535, 263, 3);
+        wr_req("C1", 2049, 271);
+      end if;
+      wait_all("C1 page split", 100000);
+      if DISJOINT then
+        check_memory <= true;
+        tick(1);
+        issue_pair(2, 1, 3, 1);
+        wait_all("C1 disjoint words", 5000);
+        n := 3;
+        if SG = 0 then n := n + to_integer(NOSG_DST_OFFSET - NOSG_SRC_OFFSET) / FLIT_BYTES; end if;
+        rd_req("C1 modified word", n, 1, 4, 0, true);
+        rd_req("C1 adjacent word", n - 1, 1, 5);
+        wait_all("C1 word readbacks", 5000);
+        check_memory <= false;
+      end if;
+      wait_done("C1");
+      soft_reset("C1");
+      verdict("C1 cache traffic and completion", e0);
+
+      if PRIVATE_L2 then
+        -- The two agents are the private L2 and the LLC DMA port. Produce
+        -- dirty data in L2, fetch it over LLC DMA, then reverse ownership.
+        e0 := errors;
+        a_bp <= false; w_bp <= false;
+        check_memory <= true;
+        apb_write(COHERENCE_REG, std_logic_vector(to_unsigned(ACC_COH_FULL, 32)));
+        start_run("C3 private owner");
+        wr_req("C3 private producer", 3200, 8);
+        wait_all("C3 private producer", 3000);
+        if COH_MODE = ACC_COH_LLC then wait_done("C3 producer flush"); end if;
+        soft_reset("C3 switch to LLC DMA");
+        if COH_MODE = ACC_COH_LLC then
+          apb_write(COHERENCE_REG, std_logic_vector(to_unsigned(ACC_COH_LLC, 32)));
+        else
+          apb_write(COHERENCE_REG, std_logic_vector(to_unsigned(ACC_COH_RECALL, 32)));
+        end if;
+        start_run("C3 shared observer");
+        n := 3200;
+        if SG = 0 then n := n + to_integer(NOSG_DST_OFFSET - NOSG_SRC_OFFSET) / FLIT_BYTES; end if;
+        rd_req("C3 shared readback", n, 8, 5, 0, true);
+        wait_all("C3 shared readback", 3000);
+        check_memory <= false;
+        tick(1);
+        wr_req("C3 shared overwrite", 3200, 8);
+        wait_all("C3 shared overwrite", 3000);
+        wait_done("C3 shared done");
+        soft_reset("C3 switch to private L2");
+        apb_write(COHERENCE_REG, std_logic_vector(to_unsigned(ACC_COH_FULL, 32)));
+        start_run("C3 private observer");
+        rd_req("C3 private readback", n, 8, 1);
+        wait_all("C3 private readback", 3000);
+        verdict("C3 private/LLC ownership handoff", e0);
+      end if;
+    end if;
+
+    if DISJOINT and AXI_OT < 0 and COH_MODE = ACC_COH_NONE then
       e0 := errors;
       boot("D2 coincident read/write tails and early DONE");
       hold_read <= true;
@@ -1170,10 +1368,10 @@ begin
 
     if errors = 0 then
       report "TB PASSED: esp_acc_dma (scatter_gather = " & integer'image(SG) &
-        ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
+        ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
     else
       report "TB FAILED: esp_acc_dma, " & integer'image(errors) & " errors (scatter_gather = " &
-        integer'image(SG) & ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
+        integer'image(SG) & ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) & ", disjoint = " & boolean'image(DISJOINT) & ", coherence = " & integer'image(COH_MODE) & ", private L2 = " & boolean'image(PRIVATE_L2) & ", axi_ot = " & integer'image(AXI_OT) & ")" severity note;
     end if;
     done <= true;
     wait;

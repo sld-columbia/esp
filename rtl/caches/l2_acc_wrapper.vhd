@@ -40,7 +40,8 @@ entity l2_acc_wrapper is
     mem_info    : tile_mem_info_vector(0 to MEM_ID_RANGE_MSB);
     cache_y     : yx_vec(0 to 2**NL2_MAX_LOG2 - 1);
     cache_x     : yx_vec(0 to 2**NL2_MAX_LOG2 - 1);
-    cache_tile_id : cache_attribute_array);
+    cache_tile_id : cache_attribute_array;
+    disjoint_dma : boolean := false);
   port (
     rst : in std_ulogic;
     clk : in std_ulogic;
@@ -188,13 +189,15 @@ architecture rtl of l2_acc_wrapper is
   signal flush_hold : std_ulogic;
 
   -------------------------------------------------------------------------------
-  -- FSM: Requests/Responses from/to accelerator (handled one at a time)
+  -- DMA read pipeline and independent write cursor on the shared cache port
   -------------------------------------------------------------------------------
-  type req_acc_fsm is (idle, load, store, wait_rsp);
+  type req_acc_fsm is (idle, load, wait_rsp);
 
   type req_acc_reg_type is record
     state           : req_acc_fsm;
-    -- req
+    store_active    : std_ulogic;
+    store_addr      : addr_t;
+    -- read
     addr            : addr_t;
     offset          : integer range 0 to WORDS_PER_LINE - 1;
     valid_words_cnt : integer range 0 to WORDS_PER_LINE;
@@ -211,6 +214,8 @@ architecture rtl of l2_acc_wrapper is
 
   constant REQ_ACC_REG_DEFAULT : req_acc_reg_type := (
     state           => idle,
+    store_active    => '0',
+    store_addr      => (others => '0'),
     addr            => (others => '0'),
     dcs_en          => '0',
     use_owner_pred  => '0',
@@ -815,14 +820,16 @@ begin  -- architecture rtl of l2_acc_wrapper
   fsm_req_acc : process (req_acc_reg, cpu_req_ready,
                          dma_read, dma_write, dma_length, dma_address,
                          dma_snd_valid, dma_snd_data, dma_rcv_ready,
-                         rd_rsp_valid, rd_rsp_data_line)
+                         rd_rsp_valid, rd_rsp_data_line, spandex_conf)
 
     variable reg : req_acc_reg_type;
+    variable read_uses_port : boolean;
 
   begin
 
     -- copy current state into a variable
     reg := req_acc_reg;
+    read_uses_port := false;
 
     -- default values of output signals
     dma_ready <= '0';
@@ -842,47 +849,44 @@ begin  -- architecture rtl of l2_acc_wrapper
 
     rd_rsp_ready <= '0';
 
+    -- Preserve ready in an idle bridge, including clients that sample it
+    -- before asserting a command.
+    if req_acc_reg.state = idle and req_acc_reg.store_active = '0' then
+      dma_ready <= cpu_req_ready;
+    end if;
+
     case req_acc_reg.state is
 
       -- IDLE
       when idle =>
 
-        if cpu_req_ready = '1' then
-
+        if cpu_req_ready = '1' and dma_read = '1' and
+           (disjoint_dma or req_acc_reg.store_active = '0') then
           dma_ready <= '1';
+          read_uses_port := true;
 
-          if dma_read = '1' then
+          cpu_req_valid        <= '1';
+          cpu_req_data_cpu_msg <= CPU_READ;
+          cpu_req_data_addr    <= dma_address;
+          cpu_req_data_dcs_en  <= spandex_conf(0);
+          cpu_req_data_use_owner_pred <= spandex_conf(1);
+          cpu_req_data_dcs     <= spandex_conf(3 downto 2);
+          cpu_req_data_pred_cid <= spandex_conf(7 downto 4);
 
-            cpu_req_valid        <= '1';
-            cpu_req_data_cpu_msg <= CPU_READ;
-            cpu_req_data_addr    <= dma_address;
-            cpu_req_data_dcs_en  <= spandex_conf(0);
-            cpu_req_data_use_owner_pred <= spandex_conf(1);
-            cpu_req_data_dcs     <= spandex_conf(3 downto 2);
-            cpu_req_data_pred_cid <= spandex_conf(7 downto 4);
+          reg.offset := to_integer(unsigned(dma_address(W_OFF_RANGE_HI downto W_OFF_RANGE_LO)));
 
-            reg.offset := to_integer(unsigned(dma_address(W_OFF_RANGE_HI downto W_OFF_RANGE_LO)));
-
-            if to_integer(unsigned(dma_length)) < (WORDS_PER_LINE - reg.offset) then
-              reg.valid_words_cnt := to_integer(unsigned(dma_length));
-              reg.msw := to_integer(unsigned(dma_length)) + (reg.offset - 1);
-            else
-              reg.valid_words_cnt := WORDS_PER_LINE - reg.offset;
-              reg.msw := WORDS_PER_LINE - 1;
-            end if;
-
-            reg.addr       := dma_address + (reg.valid_words_cnt * BYTES_PER_WORD);
-            reg.length     := dma_length - std_logic_vector(to_unsigned(reg.valid_words_cnt, ADDR_BITS));
-
-            reg.state := wait_rsp;
-
-          elsif dma_write = '1' then
-
-            reg.addr := dma_address;
-
-            reg.state := store;
-
+          if to_integer(unsigned(dma_length)) < (WORDS_PER_LINE - reg.offset) then
+            reg.valid_words_cnt := to_integer(unsigned(dma_length));
+            reg.msw := to_integer(unsigned(dma_length)) + (reg.offset - 1);
+          else
+            reg.valid_words_cnt := WORDS_PER_LINE - reg.offset;
+            reg.msw := WORDS_PER_LINE - 1;
           end if;
+
+          reg.addr       := dma_address + (reg.valid_words_cnt * BYTES_PER_WORD);
+          reg.length     := dma_length - std_logic_vector(to_unsigned(reg.valid_words_cnt, ADDR_BITS));
+
+          reg.state := wait_rsp;
 
         end if;
 
@@ -895,6 +899,7 @@ begin  -- architecture rtl of l2_acc_wrapper
         if rd_rsp_valid = '1' then
 
           if cpu_req_ready = '1' and to_integer(unsigned(reg.length)) /= 0 then
+            read_uses_port := true;
 
             cpu_req_valid        <= '1';
             cpu_req_data_cpu_msg <= CPU_READ;
@@ -936,15 +941,13 @@ begin  -- architecture rtl of l2_acc_wrapper
 
         dma_rcv_valid <= '1';
 
+        dma_rcv_data <= PREAMBLE_BODY & read_dma_noc_word(reg.line, reg.cnt);
+        if reg.cnt = reg.msw and unsigned(reg.length) = 0 then
+          dma_rcv_data(DMA_NOC_FLIT_SIZE - 1 downto DMA_NOC_WIDTH) <= PREAMBLE_TAIL;
+        end if;
+
         if dma_rcv_ready = '1' then
-
-          dma_rcv_data <= PREAMBLE_BODY &
-                          read_dma_noc_word(reg.line, reg.cnt);
-
-          if reg.cnt = reg.msw and to_integer(unsigned(reg.length)) = 0 then
-
-            dma_rcv_data(DMA_NOC_FLIT_SIZE - 1 downto DMA_NOC_FLIT_SIZE - PREAMBLE_WIDTH) <= PREAMBLE_TAIL;
-
+          if reg.cnt = reg.msw and unsigned(reg.length) = 0 then
             reg.state := idle;
 
           elsif reg.cnt = reg.msw then
@@ -970,37 +973,44 @@ begin  -- architecture rtl of l2_acc_wrapper
 
 
 
-      -- STORE
-      when store =>
-
-        if cpu_req_ready = '1' then
-
-          dma_snd_ready <= '1';
-
-          if dma_snd_valid = '1'  then
-
-            cpu_req_valid        <= '1';
-            cpu_req_data_cpu_msg <= CPU_WRITE;
-            cpu_req_data_addr    <= reg.addr;
-            cpu_req_data_word    <= dma_snd_data(ARCH_BITS - 1 downto 0);
-            cpu_req_data_dcs_en  <= spandex_conf(8);
-            cpu_req_data_use_owner_pred <= spandex_conf(9);
-            cpu_req_data_dcs     <= spandex_conf(11 downto 10);
-            cpu_req_data_pred_cid <= spandex_conf(15 downto 12);
-
-            reg.addr := reg.addr + BYTES_PER_WORD;
-
-            if get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_snd_data) = PREAMBLE_TAIL then
-
-              reg.state := idle;
-
-            end if;
-
-          end if;
-
-        end if;
-
     end case;
+
+    -- A command carries one direction. A write can open while read data
+    -- is outstanding. A cache-line read/prefetch wins a port collision;
+    -- each accepted line leaves cycles for stores while its words drain.
+    if dma_write = '1' and dma_read = '0' and req_acc_reg.store_active = '0' and
+       (disjoint_dma or (req_acc_reg.state = idle and cpu_req_ready = '1')) then
+      dma_ready <= '1';
+      reg.store_active := '1';
+      if disjoint_dma then
+        reg.store_addr := dma_address;
+      else
+        reg.addr := dma_address;
+      end if;
+    end if;
+
+    if req_acc_reg.store_active = '1' and cpu_req_ready = '1' and not read_uses_port then
+      dma_snd_ready <= '1';
+      if dma_snd_valid = '1' then
+        cpu_req_valid <= '1';
+        cpu_req_data_cpu_msg <= CPU_WRITE;
+        if disjoint_dma then
+          cpu_req_data_addr <= reg.store_addr;
+          reg.store_addr := reg.store_addr + BYTES_PER_WORD;
+        else
+          cpu_req_data_addr <= reg.addr;
+          reg.addr := reg.addr + BYTES_PER_WORD;
+        end if;
+        cpu_req_data_word <= dma_snd_data(ARCH_BITS - 1 downto 0);
+        cpu_req_data_dcs_en <= spandex_conf(8);
+        cpu_req_data_use_owner_pred <= spandex_conf(9);
+        cpu_req_data_dcs <= spandex_conf(11 downto 10);
+        cpu_req_data_pred_cid <= spandex_conf(15 downto 12);
+        if get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_snd_data) = PREAMBLE_TAIL then
+          reg.store_active := '0';
+        end if;
+      end if;
+    end if;
 
     req_acc_reg_next <= reg;
 

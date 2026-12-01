@@ -1,12 +1,21 @@
 # Concurrent reads and writes in the ESP native DMA socket
 
-Start with one non-coherent read and one independent write per accelerator. The functional milestone is a write packet making progress while read data is outstanding, including a cycle in which the accelerator transfers both payloads. ESP already has separate FIFOs for outgoing DMA requests on NoC6 and incoming replies on NoC4. Read requests and write packets still share one outgoing FIFO. [Accelerator tile queues](https://github.com/sld-columbia/esp/blob/927ae88a5ab7f14b90c113ddefc277803adaaae5/rtl/sockets/queues/acc_tile_q.vhd#L318-L370)
+Stage 1 allows one read and one independent write per accelerator in each native DMA coherence mode. The functional milestone is a write packet making progress while read data is outstanding, including a cycle in which the accelerator transfers both payloads. ESP already has separate FIFOs for outgoing DMA requests on NoC6 and incoming replies on NoC4. Read requests and write packets still share one outgoing FIFO. [Accelerator tile queues](https://github.com/sld-columbia/esp/blob/927ae88a5ab7f14b90c113ddefc277803adaaae5/rtl/sockets/queues/acc_tile_q.vhd#L318-L370)
 
 ## Stage 1 implementation and results
 
-For a native accelerator that guarantees disjoint physical read and write ranges during overlap, set `disjoint_dma="1"` on its accelerator XML element and regenerate the socket. The attribute defaults to false. The opt-in applies to every invocation of that accelerator. It adds no software register or accelerator port. P2P, coherent operations and page-table loading use the existing paths. The generator was exercised with the stock vecadd RTL metadata both with and without the attribute.
+For a native accelerator that guarantees disjoint physical read and write ranges during overlap, set `disjoint_dma="1"` on its accelerator XML element and regenerate the socket. The attribute defaults to false. The opt-in applies to every invocation of that accelerator. It adds no software register or accelerator port. P2P and page-table loading use their existing paths. Software selects coherence for each invocation through the existing register. The generator was exercised with the stock vecadd RTL metadata both with and without the attribute.
 
-The socket can grant one read and one write descriptor on the same edge. Each retains its address cursor, remaining length and transfer size. They share the original TLB RAM, translator and outgoing packet builder. Arbitration alternates eligible directions at packet boundaries, with a maximum of 256 data flits per ordinary disjoint packet and additional fragmentation at scatter-gather boundaries. An open write packet must be allowed to finish before another read header can use that FIFO. Independent return logic delivers read data under backpressure and can retire on the same edge as the write tail. The write slot retires when its final payload enters the outgoing FIFO. Software reset and DONE wait for the socket to drain the accepted work. A posted write may still be in flight at the memory target.
+The socket can grant one read and one write descriptor on the same edge. Each retains its address cursor, remaining length and transfer size. They share the original TLB RAM, translator and outgoing packet builder. Arbitration alternates eligible directions at packet boundaries, with a maximum of 256 data flits per packet (16 for LLC/recall reads) and additional fragmentation at scatter-gather boundaries. An open write packet must be allowed to finish before another read header can use that FIFO. Independent return logic delivers read data under backpressure and can retire on the same edge as the write tail. The write slot retires when its final payload enters the outgoing FIFO or the private L2 accepts the final store. Software reset and DONE wait for the socket to drain the accepted work. A posted write may still be in flight at the memory target.
+
+| Programmed mode | Read and write paths |
+| --- | --- |
+| None | Read replies and outgoing writes use the uncached DMA planes. |
+| LLC and recall | The shared LLC DMA request queue carries read headers and write packets. A 16-flit socket buffer can absorb an entire read fragment even if the accelerator stops accepting data. This lets the LLC finish its reply and service a waiting write. Coherent write packets carry their length implicitly in the tail. |
+| Full with private L2 | The socket issues commands to the private cache. Read data arrives without a NoC header. The L2 bridge retains an independent store address and arbitrates cache requests with line reads. It can write while a fetched line waits for the accelerator. DONE waits for the existing cache flush or fence acknowledgement. |
+| Full without private L2 | ESP maps full to recall and uses the LLC DMA path. When the SoC has no LLC, ESP maps every programmed mode to none. |
+
+The disjoint guarantee applies to physical byte ranges, including addresses reached through scatter-gather translation. Disjoint words may share a cache line. An invocation uses its selected coherence mode until it drains. The opt-in permits concurrent transfers and preserves each mode's existing software cache maintenance and visibility rules.
 
 The following are **simultaneous accelerator payload handshakes** for a 64-flit input and 64-flit output followed by output readback. The released AXI proxy drove a stateful AXI target through the test fixture. The fixture connected the socket and proxy with bounded FIFOs. The memory and accelerator shared a clock.
 
@@ -19,11 +28,19 @@ The 22 Questa runs comprised two TLB runs and twenty native-socket runs, using b
 
 To repeat the regressions, build the VC707 simulation work library from this branch, run `run_tlb_tb.sh <modelsim-directory>` and `run_dma_tb.sh <modelsim-directory>` from this directory, then repeat with the other value of `CONFIG_DMA_MAX_READS`. The AXI fixture selects the memory-proxy setting independently in each simulation.
 
+### Cache-enabled regression
+
+Run `rtl/sockets/proxy/sim/run_dma_tb.sh <modelsim-workspace> --coherent` against a compiled cache-enabled 64-bit ESP workspace with 128-bit lines, a 64-bit external memory link, the cache RTL and vendor memory models. The fixture instantiates the production private-L2 bridge, memory-tile LLC wrapper and cache controllers, connects them with eight-flit FIFOs, and models external RAM. An external-link elaboration fix gives the LLC AXI write-response ready signal one driver per interface selection.
+
+The tests exercise both addressing modes, disjoint DMA enabled and disabled, all four register settings and the full-to-recall fallback. They check readback, stable data under stalls, completion with a blocked reader, a writer finishing while read data is held, page and cache-line boundaries, and an ownership handoff between the private cache and the LLC DMA port. The LLC-only handoff flushes the private producer. The recall test reads an unflushed private owner. Both then overwrite the data over LLC DMA and read it back through private L2. The test drives the cache interfaces directly. CPU software and FPGA timing are outside this fixture.
+
+On ESP's MESI RTL, LLC and recall each transferred both payloads on three cycles of the 64-read/64-write case with either addressing mode. With a private L2, reads and writes interleaved but the cold-cache run had zero same-cycle beats. A separate test held a valid read beat, issued an independent write, and observed both payload handshakes on the same cycle. These observations characterize functional concurrency. Application speedup needs a separate benchmark.
+
 ## Incremental hardware cost
 
 Run `vivado -mode batch -source <path-to-this-directory>/synth_dma_area.tcl -tclargs <vc707-build-directory> <output-directory>` with the generated SoCGen and SocketGen packages. The fixture exposes the native socket I/O, uses two fixed memory-tile destinations, 16 TLB entries, scatter-gather and a 10 ns clock. The comparison uses VC707 part `xc7vx485tffg1761-2`, a 64-bit DMA NoC and read depth one.
 
-Vivado 2023.2 reported the following for out-of-context socket synthesis.
+Vivado 2023.2 reported the following for the original non-coherent-only revision `e672028b1` with the LLC disabled.
 
 | Resource | Disjoint DMA off | Disjoint DMA on | Increment |
 | --- | ---: | ---: | ---: |
@@ -33,6 +50,8 @@ Vivado 2023.2 reported the following for out-of-context socket synthesis.
 | DSPs | 0 | 0 | 0 |
 
 Estimated setup slack at 10 ns went from +5.492 ns to +5.349 ns. The fixture exposes all socket ports and uses the default register masks. These are pre-placement figures for this configuration. Board-level frequency and application performance require implementation and workload measurements.
+
+With the LLC enabled at depth one, the current socket uses 7,493 slice LUTs and 4,926 registers with disjoint DMA off, and 8,006 LUTs and 5,069 registers with it on. The increment is 513 LUTs (6.8%) and 143 registers (2.9%). Both runs used zero BRAM and DSPs. Estimated setup slack was +5.991 ns and +6.023 ns respectively. The synthesis top includes the socket and its TLB. The private-L2 bridge and the memory tile sit outside this measurement.
 
 ## Stages 2 and 3
 

@@ -257,7 +257,8 @@ package cachepackage is
       mem_info    : tile_mem_info_vector(0 to MEM_ID_RANGE_MSB);
       cache_y     : yx_vec(0 to 2**NL2_MAX_LOG2 - 1);
       cache_x     : yx_vec(0 to 2**NL2_MAX_LOG2 - 1);
-      cache_tile_id : cache_attribute_array);
+      cache_tile_id : cache_attribute_array;
+      disjoint_dma : boolean := false);
     port (
       rst : in std_ulogic;
       clk : in std_ulogic;

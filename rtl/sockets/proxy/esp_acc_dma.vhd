@@ -161,11 +161,17 @@ architecture rtl of esp_acc_dma is
   -- A long write may occupy the shared request FIFO only until the next
   -- packet boundary. Limit that interval even for physically contiguous DMA.
   constant DISJOINT_PACKET_FLITS : positive := 256;
-  function packet_units(remaining : unsigned(31 downto 0)) return std_logic_vector is
-    variable limit : positive := DISJOINT_PACKET_FLITS;
+  -- The LLC may block new requests until its entire DMA reply drains.
+  -- Reserve space for one complete coherent read fragment at issue.
+  constant LLC_READ_FLITS : positive := 16;
+  signal llc_read, buffered_pop, buffered_valid : std_ulogic;
+  signal buffered_data : dma_noc_flit_type;
+  function packet_units(remaining : unsigned(31 downto 0);
+                        max_flits : positive := DISJOINT_PACKET_FLITS) return std_logic_vector is
+    variable limit : positive := max_flits;
   begin
     if scatter_gather = 0 then
-      limit := DISJOINT_PACKET_FLITS * (DMA_NOC_WIDTH / 32);
+      limit := max_flits * (DMA_NOC_WIDTH / 32);
     end if;
     if remaining > limit then
       return std_logic_vector(to_unsigned(limit, 32));
@@ -493,7 +499,7 @@ begin  -- rtl
 
   -- A dynamic P2P request waits for both ordinary DMA descriptors to drain.
   -- Qualify the per-request sidebands with valid: idle ports are don't-care.
-  plain_requests <= '1' when disjoint_dma and tlb_entries /= 0 and coherence = ACC_COH_NONE
+  plain_requests <= '1' when disjoint_dma and tlb_entries /= 0
     and bankreg(P2P_REG)(P2P_BIT_SRC_IS_P2P) = '0'
     and bankreg(P2P_REG)(P2P_BIT_DST_IS_P2P) = '0'
     and (rd_request = '0' or unsigned(rd_source) = 0)
@@ -516,6 +522,52 @@ begin  -- rtl
                 '0' when disjoint_mode = '1' or (dma_state = running and plain_requests = '1') else rd_request;
   issue_write <= write_desc.valid when disjoint_mode = '1' else
                  '0' when dma_state = running and plain_requests = '1' else wr_request;
+
+  llc_read <= '1' when coherence = ACC_COH_LLC or coherence = ACC_COH_RECALL else '0';
+
+  llc_reply_buffer: if disjoint_dma and CFG_LLC_ENABLE /= 0 generate
+    type reply_memory is array (0 to LLC_READ_FLITS - 1) of dma_noc_flit_type;
+    signal words : reply_memory;
+    signal write_ptr, read_ptr : unsigned(log2(LLC_READ_FLITS) downto 0);
+    signal collecting : std_ulogic;
+  begin
+    -- The high pointer bit distinguishes full from empty. Only one read
+    -- fragment can be in flight, including beats awaiting the accelerator.
+    buffered_data <= words(to_integer(read_ptr(read_ptr'high - 1 downto 0)));
+    buffered_valid <= '1' when read_ptr /= write_ptr else '0';
+    buffered_pop <= collecting and not dma_rcv_empty_int;
+    store: process(clk)
+    begin
+      if rising_edge(clk) and buffered_pop = '1' then
+        words(to_integer(write_ptr(write_ptr'high - 1 downto 0))) <= dma_rcv_data_out_int;
+      end if;
+    end process;
+    pointers: process(clk, rst)
+    begin
+      if rst = '0' then
+        write_ptr <= (others => '0');
+        read_ptr <= (others => '0');
+        collecting <= '0';
+      elsif rising_edge(clk) then
+        if read_reply = expect_header and llc_read = '1' and dma_rcv_empty_int = '0' then
+          collecting <= '1';
+        elsif buffered_pop = '1' then
+          write_ptr <= write_ptr + 1;
+          if get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out_int) = PREAMBLE_TAIL then
+            collecting <= '0';
+          end if;
+        end if;
+        if buffered_valid = '1' and bufdin_ready = '1' then
+          read_ptr <= read_ptr + 1;
+        end if;
+      end if;
+    end process;
+  end generate;
+  no_llc_reply_buffer: if not disjoint_dma or CFG_LLC_ENABLE = 0 generate
+    buffered_data <= (others => '0');
+    buffered_pop <= '0';
+    buffered_valid <= '0';
+  end generate;
 
   disjoint_descriptors: process (clk, rst)
     variable fragment_units : unsigned(31 downto 0);
@@ -552,7 +604,12 @@ begin  -- rtl
         end if;
       end if;
       if read_sent = '1' then
-        read_reply <= expect_header;
+        -- Private L2 returns data directly. The two NoC paths prepend a header.
+        if coherence = ACC_COH_FULL then
+          read_reply <= deliver_data;
+        else
+          read_reply <= expect_header;
+        end if;
       elsif read_reply = expect_header and dma_rcv_empty_int = '0' then
         read_reply <= deliver_data;
       elsif read_retired = '1' then
@@ -663,7 +720,11 @@ begin  -- rtl
       if rd_handshaken = '0' and rd_handshaken_n = '1' then
         if disjoint_mode = '1' then
           rd_index_r  <= std_logic_vector(read_desc.index);
-          rd_length_r <= packet_units(read_desc.remaining);
+          if llc_read = '1' then
+            rd_length_r <= packet_units(read_desc.remaining, LLC_READ_FLITS);
+          else
+            rd_length_r <= packet_units(read_desc.remaining);
+          end if;
         else
           rd_index_r  <= rd_index;
           rd_length_r <= rd_length;
@@ -691,7 +752,7 @@ begin  -- rtl
                                    dma_snd_wrreq_int, dma_snd_data_in_int, dma_snd_full,
                                    llc_coherent_dma_rcv_data_out, llc_coherent_dma_rcv_empty,
                                    llc_coherent_dma_snd_full, p2p_req_rcv_rdreq,
-                                   p2p_rsp_snd_wrreq, p2p_rsp_snd_data_in, coherence_tmp) is
+                                   p2p_rsp_snd_wrreq, p2p_rsp_snd_data_in, coherence_tmp, coherence) is
   begin  -- process coherence_model_select
 
     if CFG_LLC_ENABLE = 0 then
@@ -846,8 +907,10 @@ begin  -- rtl
 
     header_v := (others => '0');
     header_v := create_header(DMA_NOC_FLIT_SIZE, local_y, local_x, mem_y, mem_x, msg_type, hprot);
-    -- Embed transaction ID for non-coherent DMA requests
-    header_v := set_dma_tran_id(header_v, dma_tran_id);
+    -- Coherent headers keep their protocol-defined reserved bits.
+    if msg_type = DMA_TO_DEV or msg_type = DMA_FROM_DEV then
+      header_v := set_dma_tran_id(header_v, dma_tran_id);
+    end if;
     if is_p2p = '0' then
       header <= header_v;
     else
@@ -1017,7 +1080,9 @@ begin  -- rtl
                           rd_handshaken, wr_handshaken,
                           rd_source, tlb_req_ready, read_size_fifo, disjoint_mode, disjoint_busy,
                           issue_read, issue_write, prefer_write, read_reply, read_desc, read_tag,
-                          acc_tag_from_tlb, acc_req_last_from_tlb)
+                          acc_tag_from_tlb, acc_req_last_from_tlb, llc_read,
+                          buffered_pop, buffered_valid, buffered_data)
+    variable reply_flit : dma_noc_flit_type;
     variable payload_data : dma_noc_flit_type;
     variable preamble : noc_preamble_type;
     variable msg : noc_msg_type;
@@ -1175,7 +1240,13 @@ begin  -- rtl
           coherent_dma_read <= '1';
           if coherent_dma_ready = '1' then
             dma_tran_header_sent <= '1';
-            dma_next <= reply_data;
+            if disjoint_mode = '1' then
+              dma_tran_done <= '1';
+              read_sent <= '1';
+              dma_next <= running;
+            else
+              dma_next <= reply_data;
+            end if;
           end if;
         else
           coherent_dma_write <= '1';
@@ -1458,7 +1529,7 @@ begin  -- rtl
             -- In case of a write, length is not the tail!
             dma_snd_data_in_int(DMA_NOC_FLIT_SIZE - 1 downto DMA_NOC_FLIT_SIZE - PREAMBLE_WIDTH) <= PREAMBLE_BODY;
             dma_next <= request_data;
-          elsif disjoint_mode = '1' and msg = DMA_TO_DEV then
+          elsif disjoint_mode = '1' and (msg = DMA_TO_DEV or msg = REQ_DMA_READ) then
             -- Release the translator on injection. The read descriptor owns
             -- the response until the accelerator accepts its final beat.
             dma_tran_done <= '1';
@@ -1620,18 +1691,27 @@ begin  -- rtl
     -- The read return and write injection can retire on the same edge.
     if read_reply = expect_header and dma_rcv_empty_int = '0' then
       dma_rcv_rdreq_int <= '1';
-    elsif read_reply = deliver_data and dma_rcv_empty_int = '0' then
-      bufdin_valid <= '1';
-      bufdin_data <= fix_endian(dma_rcv_data_out_int(DMA_NOC_WIDTH - 1 downto 0), read_desc.size);
+    elsif read_reply = deliver_data then
+      if llc_read = '1' then
+        dma_rcv_rdreq_int <= buffered_pop;
+        reply_flit := buffered_data;
+        bufdin_valid <= buffered_valid;
+      else
+        dma_rcv_rdreq_int <= bufdin_ready and not dma_rcv_empty_int;
+        reply_flit := dma_rcv_data_out_int;
+        bufdin_valid <= not dma_rcv_empty_int;
+      end if;
+      bufdin_data <= fix_endian(reply_flit(DMA_NOC_WIDTH - 1 downto 0), read_desc.size);
       bufdin_tag <= read_tag;
-      read_burst <= '1';
-      burst <= '1';
-      dma_rcv_rdreq_int <= bufdin_ready;
-      if preamble = PREAMBLE_TAIL then
-        if read_desc.remaining = 0 then
-          bufdin_last <= '1';
+      if (llc_read = '1' and buffered_valid = '1') or (llc_read = '0' and dma_rcv_empty_int = '0') then
+        read_burst <= '1';
+        burst <= '1';
+        if get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & reply_flit) = PREAMBLE_TAIL then
+          if read_desc.remaining = 0 then
+            bufdin_last <= '1';
+          end if;
+          read_retired <= bufdin_ready;
         end if;
-        read_retired <= bufdin_ready;
       end if;
     end if;
     case rsp_state is
