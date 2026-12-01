@@ -141,6 +141,52 @@ An independently recoverable P2P change can retain the producer descriptor and p
 
 The sibling recovery kit `esp-native-dma-checkpoints/stage2a` contains the tagged sources, replay inputs, arbitration and P2P traces, raw Vivado reports and paired measurements in `cycles.csv` and `area.csv`.
 
+## Stage 2b. Two disjoint writes
+
+RTL commit `ab61b0207` adds one optional pending write descriptor. Select `disjoint_dma="1" disjoint_write_depth="2"` in the native accelerator XML. The independent read-depth, issue-controller and legacy settings retain their defaults. The accelerator may change its descriptor fields immediately after a grant and must supply the untagged write data in descriptor order. The physical address sets of concurrent transfers must be disjoint.
+
+The write head retains its address, remaining length and size through stalls and across all fragments. Its credit is released when its final data beat enters the outgoing DMA FIFO or is accepted by the private L2. A new descriptor can take the released slot on that same edge, including when a second descriptor is already waiting. Only the head uses the translator and packet registers for writes. An open write packet owns its output through the tail. Read/write preference still changes at fragment capture. Software reset and DONE account for both write slots and the existing read slots. The completion boundary for a posted write is unchanged.
+
+### Functional evidence and observed concurrency
+
+W1 issues eight independent eight-beat writes and two independent eight-beat reads. A stateful readback checks the 64 written words. W2 holds the producer and sink, fills both write slots (and both read slots when enabled), then offers a third write while the oldest crosses a fragment boundary. The bench checks that the 257th accepted write beat releases the credit, that the next slot is granted on precisely that edge, and that early DONE drains the remaining work. W3 holds two writes through a software reset request, then checks drain and restart. Existing mode, cache ownership, partial-store, two-LLC routing, AXI proxy and TLB tests also run.
+
+| Interface | What the simulation establishes |
+| --- | --- |
+| Accelerator | At write depth two the IP receives two grants before the first descriptor's final data beat. At depth one it receives one. |
+| Uncached packet output | One packet at a time owns the output FIFO. Both write depths reach two accepted AXI AWs before a B response with the delayed-response target. The socket has no B input. |
+| LLC and recall | The fixture counts from socket header injection through consumption of the tail by the LLC wrapper. W1 reaches two packets in this interval with either write depth. Readback verifies the final data. |
+| Full with private L2 | The bridge accepts one store stream at a time, from command handshake through final accepted data beat. The additional descriptor waits in the socket. The normal completion sequence retains its flush/fence. Full without a private L2 takes the recall path. |
+
+Across 48 configurations, 1,168 testbench runs passed on the 64-bit no-cache, MESI and Spandex fixtures. Each tuple of read depth, write depth, issue controller, cache backend and legacy depth uses an independent work library. Six Stage 2a controls contributed another 146 runs with the same Stage 2b stimulus. All 76 paired depth-one-write measurements reproduced the predecessor. The comparison includes direct and scatter-gather addressing and all runtime coherence modes.
+
+### Matched performance and synthesis
+
+W1 times the interval from the initial simultaneous read/write submission through observed completion of both data streams. It excludes later drain, readback and DONE. These pairs use scatter-gather, split issue, two disjoint read slots and legacy read depth one. AXI completion in the timed window uses the W handshake at the slave. Cache-mode timing uses the socket data handshake. The AXI target can hold two writes and releases B 48 clocks after each WLAST.
+
+| Endpoint | One write, cycles | Two writes, cycles |
+| --- | ---: | ---: |
+| Uncached multi-outstanding AXI | 233 | 260 |
+| MESI LLC or recall | 260 | 260 |
+| MESI full with private L2 | 990 | 918 |
+| Spandex LLC or recall | 330 | 330 |
+| Spandex full with private L2 | 764 | 722 |
+
+The result depends on the request sequence. On the same uncached AXI fixture, removing both reads gave 209 cycles at depth one and 208 at depth two. With the reads present the deeper queue allowed the driver to submit its second read earlier. Its header preceded the fourth write at depth two and followed the fourth write at depth one. The measured mixed workload took longer with the deeper queue. These measurements use the fixture's bounded request FIFO and delayed AXI B channel. Board workloads and integrated timing require separate evaluation.
+
+Vivado 2023.2 synthesized the socket and TLB out of context for VC707 at 10 ns. Each pair fixes the read depth and compares one write slot with two. The existing private cache bridge and memory tile require no Stage 2b production changes.
+
+| LLC | Read slots | LUTs, 1 → 2 writes | FFs, 1 → 2 writes | BRAM tiles, 1 → 2 writes | Estimated WNS in ns, 1 → 2 writes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| off | 1 | 7,455 → 7,390 | 5,065 → 5,127 | 0 → 0 | +6.010 → +5.851 |
+| off | 2 | 8,121 → 7,685 | 5,243 → 5,304 | 1 → 1 | +4.861 → +4.877 |
+| on | 1 | 8,064 → 7,854 | 5,076 → 5,138 | 0 → 0 | +6.035 → +5.831 |
+| on | 2 | 7,887 → 7,971 | 5,259 → 5,320 | 1 → 1 | +4.580 → +4.387 |
+
+Every row used zero DSPs. The write queue adds 61–62 flip-flops, with no additional BRAM in these builds. LUT deltas include changes in synthesis mapping. At two read slots and one write, the preceding Stage 2a tag used 7,935 LUTs and 5,242 FFs without an LLC, and 8,414 LUTs and 5,257 FFs with an LLC. At one read and one write the predecessor used 7,537 LUTs and 5,065 FFs without an LLC, and 8,047 LUTs and 5,076 FFs with an LLC. The paired regression above checked the default write-depth behavior independently of these changes in mapped area. Integrated tile resources and routed timing require separate builds.
+
+The sibling kit `esp-native-dma-checkpoints/stage2b` contains both tagged source trees and all three pinned submodule bundles, plus the generated inputs, reports, comparison CSVs and scripts to replay the tests. The separate P2P change follows this checkpoint. Preserve each historical tag when creating and verifying its P2P variant.
+
 ## Recoverable implementations and comparison protocol
 
 Use one cumulative feature branch per implementation step. Cut each branch from the preceding accepted checkpoint. Give every accepted RTL revision an annotated tag. Keep tags at their original commits and pin dependent repositories through their ESP gitlinks. Use a separate commit for measurements so a report edit does not change the hardware reference. The stage 1 checkpoint includes its report, and its RTL matches `8cd731442`.
@@ -155,6 +201,7 @@ Use one cumulative feature branch per implementation step. Cut each branch from 
 | `native-dma/stage1` | `4f64639c9` | Verified stage 1 with MESI and Spandex, pinning companion `0eb176cc9` |
 | `native-dma/split-issue` | RTL `c4256cf3a` | Independent read and write issue FSMs, one disjoint descriptor per direction |
 | `native-dma/stage2a` | RTL `0ac4a40eb` | Two disjoint reads and one write, ordered delivery across the supported coherence modes |
+| `native-dma/stage2b` | RTL `ab61b0207` | Independently selectable depths of one or two for disjoint reads and writes |
 
 The local recovery kit is in the sibling directory `esp-native-dma-checkpoints/stage1`. It contains Git bundles for ESP, both cache repositories and the Stratus headers, a full-SHA checkpoint manifest, generated simulation inputs and the Spandex RTL used in validation, logs and the two socket area report pairs. Run its `restore.sh <tag> <new-directory>` to recover a version with the matching cache sources. Run its `replay.sh` to rebuild the native regressions from that checkout. Each run gets its own output directory. The split checkpoint has its own offline kit in `esp-native-dma-checkpoints/split-issue`, with both tagged source trees, the matched test harness, the raw reports and the paired measurements. The queued-read branch starts at `native-dma/split-issue` and retains both issue controllers.
 
@@ -163,7 +210,7 @@ The local recovery kit is in the sibling directory `esp-native-dma-checkpoints/s
 | Checkpoint | New behavior | Controlled comparison |
 | --- | --- | --- |
 | Stage 2a (verified) | Two disjoint reads and one write across the supported modes. | Read depths 1 and 2 on the same revision, with write depth 1. Historical control uses the preceding fixed-depth split-issue checkpoint. |
-| Stage 2b | Add **disjoint write** queueing and per-path completion tracking. | Synthesize and run (read, write) depths (1,1), (Q,1), (1,Q), and (Q,Q). Record accepted descriptors, in-flight downstream requests and observed completions separately. Report the effective depth on paths that serialize downstream. |
+| Stage 2b (verified) | Two disjoint write descriptors with per-path completion measurements. | Synthesize and run (read, write) depths (1,1), (Q,1), (1,Q), and (Q,Q). Record accepted descriptors, in-flight downstream requests and observed completions separately. Report the effective depth on paths that serialize downstream. |
 | Stage 3a | Establish correct ordering for intersecting physical ranges using conservative serialization and the appropriate completion or read-capture event. | Run the disjoint corpus on both stages. Run dependent traces on implementations that support their ordering contract. Check RAW, WAR, WAW, scatter-gather aliases and partial writes. |
 | Stage 3b | Allow independent work past a pending dependency using physical-range tracking. | At equal queue depths and completion semantics, compare conservative ordering and range tracking on identical disjoint, partial-overlap and full-overlap traces. |
 
