@@ -185,11 +185,11 @@ int probe(struct esp_device **espdevs, unsigned vendor, unsigned devid, const ch
                 fprintf(stderr, "Error: cannot allocate esp_device list\n");
                 exit(EXIT_FAILURE);
             }
-            (*espdevs)[ndev - 1].vendor = vend;
-            (*espdevs)[ndev - 1].id     = id;
-            (*espdevs)[ndev - 1].number = number;
-            (*espdevs)[ndev - 1].irq    = irq;
-            (*espdevs)[ndev - 1].addr   = addr;
+            (*espdevs)[ndev - 1].vendor           = vend;
+            (*espdevs)[ndev - 1].id               = id;
+            (*espdevs)[ndev - 1].number           = number;
+            (*espdevs)[ndev - 1].irq              = irq;
+            (*espdevs)[ndev - 1].addr             = addr;
             (*espdevs)[ndev - 1].dma_address_bits = 0;
             (*espdevs)[ndev - 1].sg_entry_bytes   = 0;
             printf("[probe]  %s.%u registered\n", name, (*espdevs)[ndev - 1].number);
@@ -202,7 +202,7 @@ int probe(struct esp_device **espdevs, unsigned vendor, unsigned devid, const ch
 }
 #elif __riscv
 
-static unsigned ndev = 0;
+static unsigned ndev                 = 0;
 static const char *probe_target_name = NULL;
 
 static void esp_open(const struct fdt_scan_node *node, void *extra)
@@ -222,9 +222,8 @@ static void esp_prop(const struct fdt_scan_prop *prop, void *extra)
 
     if (!strcmp(prop->name, "compatible")) {
         const int match = (fdt_string_list_index(prop, name) >= 0);
-	
-	if (match) 
-	   (*espdevs)[ndev].compat = 1;
+
+        if (match) (*espdevs)[ndev].compat = 1;
     }
     else if (!strcmp(prop->name, "reg"))
         fdt_get_address(prop->node->parent, prop->value, (uint64_t *)&(*espdevs)[ndev].addr);
@@ -238,7 +237,7 @@ static void esp_prop(const struct fdt_scan_prop *prop, void *extra)
         unsigned *field = !strcmp(prop->name, ESP_DMA_PROP_ADDRESS_BITS) ?
             &(*espdevs)[ndev].dma_address_bits :
             &(*espdevs)[ndev].sg_entry_bytes;
-        *field          = value && !*field ? value : ~0U;
+        *field = value && !*field ? value : ~0U;
     }
 }
 
@@ -268,7 +267,7 @@ static void esp_done(const struct fdt_scan_node *node, void *extra)
 int probe(struct esp_device **espdevs, unsigned vendor, unsigned devid, const char *name)
 {
     struct fdt_cb cb;
-    ndev = 0;
+    ndev              = 0;
     probe_target_name = name;
 
     // Initialize first entry of the device structure (may not be discovered!)

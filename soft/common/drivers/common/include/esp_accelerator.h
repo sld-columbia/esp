@@ -90,7 +90,7 @@ enum accelerator_coherence {
     #define SPANDEX_REG 0x30
 
     /* bank(13)       : Point-to-point configuration */
-    #define MCAST_REG               0x34
+    #define MCAST_REG 0x34
 
     /* bank(22)       : Status of a third-party accelerator (e.g. GT_VORTEX).
      *                  These accelerators do not implement ESP's STATUS_REG;
@@ -98,12 +98,12 @@ enum accelerator_coherence {
      *                  while the accelerator is busy. */
     #define THIRD_PARTY_STATUS_REG       0x58
     #define THIRD_PARTY_STATUS_MASK_BUSY BIT(0)
-    #define MCAST_MASK_NDESTS       0x1F
-    #define MCAST_SHIFT_NDESTS      0
-    #define MCAST_MASK_PACKET       0x1
-    #define MCAST_SHIFT_PACKET      5
-    #define MCAST_MASK_PACKET_SIZE  0xF
-    #define MCAST_SHIFT_PACKET_SIZE 6
+    #define MCAST_MASK_NDESTS            0x1F
+    #define MCAST_SHIFT_NDESTS           0
+    #define MCAST_MASK_PACKET            0x1
+    #define MCAST_SHIFT_PACKET           5
+    #define MCAST_MASK_PACKET_SIZE       0xF
+    #define MCAST_SHIFT_PACKET_SIZE      6
 
     /* bank(16 to 95) : USR (user defined) */
 

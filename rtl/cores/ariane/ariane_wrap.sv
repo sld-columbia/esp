@@ -2,36 +2,36 @@
 // SPDX-License-Identifier: Apache-2.0
 
 module ariane_wrap #(
-    parameter              NMST             = 2,
-    parameter              NSLV             = 6,
-    parameter              AXI_ID_WIDTH     = ariane_soc::IdWidth,
-    parameter              AXI_ID_WIDTH_SLV = ariane_soc::IdWidthSlave + $clog2(NMST),
-    parameter              AXI_ADDR_WIDTH   = 64,
-    parameter              AXI_DATA_WIDTH   = 64,
-    parameter              AXI_USER_WIDTH   = 1,
-    parameter              AXI_STRB_WIDTH   = AXI_DATA_WIDTH / 8,
-    parameter              USE_SPANDEX      = 0,
+    parameter              NMST                 = 2,
+    parameter              NSLV                 = 6,
+    parameter              AXI_ID_WIDTH         = ariane_soc::IdWidth,
+    parameter              AXI_ID_WIDTH_SLV     = ariane_soc::IdWidthSlave + $clog2(NMST),
+    parameter              AXI_ADDR_WIDTH       = 64,
+    parameter              AXI_DATA_WIDTH       = 64,
+    parameter              AXI_USER_WIDTH       = 1,
+    parameter              AXI_STRB_WIDTH       = AXI_DATA_WIDTH / 8,
+    parameter              USE_SPANDEX          = 0,
     // Slave 0
-    parameter logic [63:0] ROMBase          = 64'h0000_0000_0001_0000,
-    parameter logic [63:0] ROMLength        = 64'h0000_0000_0001_0000,
+    parameter logic [63:0] ROMBase              = 64'h0000_0000_0001_0000,
+    parameter logic [63:0] ROMLength            = 64'h0000_0000_0001_0000,
     // Slave 1
-    parameter logic [63:0] APBBase          = 64'h0000_0000_6000_0000,
-    parameter logic [63:0] APBLength        = 64'h0000_0000_1000_0000,
+    parameter logic [63:0] APBBase              = 64'h0000_0000_6000_0000,
+    parameter logic [63:0] APBLength            = 64'h0000_0000_1000_0000,
     // Slave 2
-    parameter logic [63:0] CLINTBase        = 64'h0000_0000_0200_0000,
-    parameter logic [63:0] CLINTLength      = 64'h0000_0000_000C_0000,
+    parameter logic [63:0] CLINTBase            = 64'h0000_0000_0200_0000,
+    parameter logic [63:0] CLINTLength          = 64'h0000_0000_000C_0000,
     // Slave 3
-    parameter logic [63:0] SLMBase          = 64'h0000_0000_0400_0000,
-    parameter logic [63:0] SLMLength        = 64'h0000_0000_0400_0000,
+    parameter logic [63:0] SLMBase              = 64'h0000_0000_0400_0000,
+    parameter logic [63:0] SLMLength            = 64'h0000_0000_0400_0000,
     // Slave 4
-    parameter logic [63:0] SLMDDRBase       = 64'h0000_0000_C000_0000,
-    parameter logic [63:0] SLMDDRLength     = 64'h0000_0000_4000_0000,
+    parameter logic [63:0] SLMDDRBase           = 64'h0000_0000_C000_0000,
+    parameter logic [63:0] SLMDDRLength         = 64'h0000_0000_4000_0000,
     // Slave 5
-    parameter logic [63:0] DRAMBase         = 64'h0000_0000_8000_0000,
-    parameter logic [63:0] DRAMLength       = 64'h0000_0000_2000_0000,
-    parameter logic [63:0] DRAMCachedLength = 64'h0000_0000_2000_0000,
-    parameter logic [63:0] DRAMHighBase     = '0,
-    parameter logic [63:0] DRAMHighLength   = '0,
+    parameter logic [63:0] DRAMBase             = 64'h0000_0000_8000_0000,
+    parameter logic [63:0] DRAMLength           = 64'h0000_0000_2000_0000,
+    parameter logic [63:0] DRAMCachedLength     = 64'h0000_0000_2000_0000,
+    parameter logic [63:0] DRAMHighBase         = '0,
+    parameter logic [63:0] DRAMHighLength       = '0,
     parameter logic [63:0] DRAMHighCachedLength = '0
 ) (
     input logic    clk,
@@ -335,7 +335,10 @@ module ariane_wrap #(
         ExecuteRegionAddrBase: {DRAMHighBase, DRAMBase, ROMBase},
         ExecuteRegionLength: {DRAMHighCachedLength, DRAMCachedLength, ROMLength},
         // cached region
-        NrCachedRegionRules: 1 + (DRAMHighCachedLength != 0),
+        NrCachedRegionRules:
+        1 + (
+        DRAMHighCachedLength != 0
+        ),
         CachedRegionAddrBase: {DRAMHighBase, DRAMBase},
         CachedRegionLength: {DRAMHighCachedLength, DRAMCachedLength},
         //  cache config
@@ -363,29 +366,34 @@ module ariane_wrap #(
     logic [NRegions-1:0][NSLV-1:0] axi_xbar_valid_rule;
     logic [NRegions-1:0][NSLV-1:0][DecodeAddrWidth-1:0] start_addr, end_addr;
     assign start_addr[0] = {
-            DRAMBase[DecodeAddrWidth-1:0],
-            SLMDDRBase[DecodeAddrWidth-1:0],
-            SLMBase[DecodeAddrWidth-1:0],
-            CLINTBase[DecodeAddrWidth-1:0],
-            APBBase[DecodeAddrWidth-1:0],
-            ROMBase[DecodeAddrWidth-1:0]
-        };
+        DRAMBase[DecodeAddrWidth-1:0],
+        SLMDDRBase[DecodeAddrWidth-1:0],
+        SLMBase[DecodeAddrWidth-1:0],
+        CLINTBase[DecodeAddrWidth-1:0],
+        APBBase[DecodeAddrWidth-1:0],
+        ROMBase[DecodeAddrWidth-1:0]
+    };
     assign end_addr[0] = {
-            DRAMBase[DecodeAddrWidth-1:0] + DRAMLength[DecodeAddrWidth-1:0] - 1,
-            SLMDDRBase[DecodeAddrWidth-1:0] + SLMDDRLength[DecodeAddrWidth-1:0] - 1,
-            SLMBase[DecodeAddrWidth-1:0] + SLMLength[DecodeAddrWidth-1:0] - 1,
-            CLINTBase[DecodeAddrWidth-1:0] + CLINTLength[DecodeAddrWidth-1:0] - 1,
-            APBBase[DecodeAddrWidth-1:0] + APBLength[DecodeAddrWidth-1:0] - 1,
-            ROMBase[DecodeAddrWidth-1:0] + ROMLength[DecodeAddrWidth-1:0] - 1
-        };
+        DRAMBase[DecodeAddrWidth-1:0] + DRAMLength[DecodeAddrWidth-1:0] - 1,
+        SLMDDRBase[DecodeAddrWidth-1:0] + SLMDDRLength[DecodeAddrWidth-1:0] - 1,
+        SLMBase[DecodeAddrWidth-1:0] + SLMLength[DecodeAddrWidth-1:0] - 1,
+        CLINTBase[DecodeAddrWidth-1:0] + CLINTLength[DecodeAddrWidth-1:0] - 1,
+        APBBase[DecodeAddrWidth-1:0] + APBLength[DecodeAddrWidth-1:0] - 1,
+        ROMBase[DecodeAddrWidth-1:0] + ROMLength[DecodeAddrWidth-1:0] - 1
+    };
     always_comb begin
-        axi_xbar_valid_rule[0] = '1;
+        axi_xbar_valid_rule[0]         = '1;
         axi_xbar_valid_rule[0][SLMDDR] = |SLMDDRLength[DecodeAddrWidth-1:0];
     end
     if (HasHighDRAM) begin : gen_high_rule
         // The Ariane node compares inclusive end addresses.
-        assign start_addr[1] = {DecodeAddrWidth'(DRAMHighBase), {((NSLV-1)*DecodeAddrWidth){1'b0}}};
-        assign end_addr[1] = {DecodeAddrWidth'(DRAMHighBase + DRAMHighLength - 1), {((NSLV-1)*DecodeAddrWidth){1'b0}}};
+        assign start_addr[1] = {
+            DecodeAddrWidth'(DRAMHighBase), {((NSLV - 1) * DecodeAddrWidth) {1'b0}}
+        };
+        assign end_addr[1] = {
+            DecodeAddrWidth'(DRAMHighBase + DRAMHighLength - 1),
+            {((NSLV - 1) * DecodeAddrWidth) {1'b0}}
+        };
         assign axi_xbar_valid_rule[1] = NSLV'(1) << DRAM;
     end
 

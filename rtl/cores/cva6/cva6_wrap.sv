@@ -400,24 +400,36 @@ module cva6_wrap #(
         AxiIdWidthSlvPorts: unsigned'(AXI_ID_WIDTH),
         AxiIdUsedSlvPorts:  unsigned'(AXI_ID_WIDTH),
         UniqueIds:         1'b0,
-        AxiAddrWidth:      unsigned'(DecodeAddrWidth),
+        AxiAddrWidth: unsigned'(DecodeAddrWidth),
         AxiDataWidth:      unsigned'(AXI_DATA_WIDTH),
-        NoAddrRules:       unsigned'(NRules)
+        NoAddrRules: unsigned'(NRules)
     };
 
     if (DecodeAddrWidth == 64) begin : gen_xbar_64
         axi_pkg::xbar_rule_64_t [NRules-1:0] addr_map;
         // The CVA6 crossbar uses an exclusive end address.
-        assign addr_map[0] = '{idx: ROM,   start_addr: ROMBase,   end_addr: ROMBase   + ROMLength};
-        assign addr_map[1] = '{idx: APB,   start_addr: APBBase,   end_addr: APBBase   + APBLength};
-        assign addr_map[2] = '{idx: CLINT, start_addr: CLINTBase, end_addr: CLINTBase + CLINTLength};
-        assign addr_map[3] = '{idx: SLM,   start_addr: SLMBase,   end_addr: SLMBase   + SLMLength};
-        assign addr_map[4] = '{idx: DRAM,  start_addr: DRAMBase,  end_addr: DRAMBase  + DRAMLength};
+        assign addr_map[0] = '{idx: ROM, start_addr: ROMBase, end_addr: ROMBase + ROMLength};
+        assign addr_map[1] = '{idx: APB, start_addr: APBBase, end_addr: APBBase + APBLength};
+        assign addr_map[2] = '{
+                idx: CLINT,
+                start_addr: CLINTBase,
+                end_addr: CLINTBase + CLINTLength
+            };
+        assign addr_map[3] = '{idx: SLM, start_addr: SLMBase, end_addr: SLMBase + SLMLength};
+        assign addr_map[4] = '{idx: DRAM, start_addr: DRAMBase, end_addr: DRAMBase + DRAMLength};
         if (HasHighDRAM) begin : gen_high_rule
-            assign addr_map[5] = '{idx: DRAM, start_addr: DRAMHighBase, end_addr: DRAMHighBase + DRAMHighLength};
+            assign addr_map[5] = '{
+                    idx: DRAM,
+                    start_addr: DRAMHighBase,
+                    end_addr: DRAMHighBase + DRAMHighLength
+                };
         end
         if (!HasHighDRAM || SLMDDRLength != 0) begin : gen_slmddr_rule
-            assign addr_map[NRules-1] = '{idx: SLMDDR, start_addr: SLMDDRBase, end_addr: SLMDDRBase + SLMDDRLength};
+            assign addr_map[NRules-1] = '{
+                    idx: SLMDDR,
+                    start_addr: SLMDDRBase,
+                    end_addr: SLMDDRBase + SLMDDRLength
+                };
         end
         axi_xbar_intf #(
             .AXI_USER_WIDTH ( AXI_USER_WIDTH          ),

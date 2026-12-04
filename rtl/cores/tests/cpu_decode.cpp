@@ -6,9 +6,10 @@
 static double sim_time;
 double sc_time_stamp() { return sim_time; }
 
-int main() {
+int main()
+{
     Vcpu_decode_test dut;
-    dut.clk = 0;
+    dut.clk  = 0;
     dut.rstn = 0;
     dut.eval();
     for (unsigned cycle = 0; cycle < 4096 && !dut.done; ++cycle) {

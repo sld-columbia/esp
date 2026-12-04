@@ -129,8 +129,7 @@ static struct contig_desc *contig_alloc_descriptor(unsigned int n_chunks)
     if (unlikely(dma_mapping_error(NULL, desc->arr_dma_addr))) goto err_dma;
 
 #ifndef __riscv
-    dma_sync_single_for_cpu(NULL, desc->arr_dma_addr, n_chunks * sizeof(*desc->arr),
-                            DMA_TO_DEVICE);
+    dma_sync_single_for_cpu(NULL, desc->arr_dma_addr, n_chunks * sizeof(*desc->arr), DMA_TO_DEVICE);
 #endif
 
     desc->n = n_chunks;

@@ -757,7 +757,7 @@ static long esp_yx_table_init(struct esp_device *esp, struct esp_access *access)
     int i = 0;
 
     esp_yx_table_reset(esp);
-    
+
     for (i = 1; i <= access->ndev_yx_table; i++) {
         if (!esp_set_src(esp, access->acc_yx_table[i - 1], i, 1)) return -ENODEV;
     }
@@ -770,8 +770,8 @@ static int esp_access_ioctl(struct esp_device *esp, void __user *argp)
     struct contig_desc *contig = NULL;
     struct esp_access *access;
     void *arg;
-    int rc = 0;
-    bool lock_held = false;
+    int rc                  = 0;
+    bool lock_held          = false;
     bool runtime_configured = false;
     u64 id;
 
