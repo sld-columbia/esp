@@ -56,6 +56,7 @@ architecture test of sg_dma_tb is
   signal returned_data : std_logic_vector(DMA_NOC_WIDTH-1 downto 0);
   constant WRITE_DATA : std_logic_vector(63 downto 0) := x"9a3b17385a01deed";
   signal sent, irqs : integer := 0;
+  signal flush_requests : natural := 0;
 begin
   clk <= not clk after 5 ns when finished = '0' else '0';
   pop <= llc_pop when MODE = 1 or MODE = 2 else noc_pop;
@@ -99,6 +100,7 @@ begin
     if rising_edge(clk) then
       if push = '1' and full = '0' then sent <= sent+1; end if;
       if irq = '1' then irqs <= irqs+1; end if;
+      if flush='1' then flush_requests <= flush_requests+1; end if;
     end if;
   end process;
 
@@ -107,6 +109,21 @@ begin
     subtype addr is std_logic_vector(63 downto 0);
     variable expected_homes : std_logic_vector(0 to CFG_NMEM_TILE-1) := (others=>'0');
     procedure tick is begin wait until falling_edge(clk); end;
+    procedure hold_private_flush(previous_flushes, previous_irqs : natural; reason : string) is
+    begin
+      for i in 1 to 32 loop
+        exit when flush_requests /= previous_flushes;
+        tick;
+      end loop;
+      assert flush_requests = previous_flushes+1 report reason & ": missing or duplicate private flush" severity failure;
+      -- Hold longer than the allowed post-acknowledgment response window.
+      for i in 1 to 31 loop
+        tick;
+        assert bank(STATUS_REG)=x"00000001" and irqs=previous_irqs
+          report reason & ": FULL retired before the private cache flush" severity failure;
+        assert flush_requests=previous_flushes+1 report reason & ": duplicate private flush" severity failure;
+      end loop;
+    end;
     procedure write_reg(i:natural; value:word) is
     begin
       apbi.paddr <= std_logic_vector(to_unsigned(4*i,32)); apbi.pwdata <= value;
@@ -241,7 +258,9 @@ begin
     end;
     procedure complete_job(bad_home : integer := -1) is
       variable initial_irqs : natural := irqs;
+      variable initial_flushes : natural := flush_requests;
     begin
+      if MODE=3 then flush_done<='0'; end if;
       full<='1'; done<='1'; tick; done<='0';
       if expected_homes /= (expected_homes'range=>'0') then
         for j in 1 to 6 loop
@@ -250,10 +269,18 @@ begin
             report "marker bypassed request FIFO backpressure" severity failure;
         end loop;
       end if;
-      full<='0'; answer_fences(bad_home);
+      full<='0';
+      if MODE=3 then
+        hold_private_flush(initial_flushes, initial_irqs, "DONE");
+        flush_done<='1';
+      end if;
+      answer_fences(bad_home);
       for i in 1 to 5 loop tick; end loop;
       if bad_home=-1 then
         assert bank(STATUS_REG)=x"00000002" report "valid job did not complete" severity failure;
+        if MODE=3 then
+          assert irqs=initial_irqs+1 report "FULL DONE must raise one IRQ" severity failure;
+        end if;
       else
         assert bank(STATUS_REG)=x"00000004" report "failed home did not produce terminal ERR" severity failure;
       end if;
@@ -325,7 +352,7 @@ begin
       wait until rising_edge(clk) and bank(STATUS_REG)(STATUS_BIT_DONE)='1'; tick; ack;
     end;
     variable pt, chunk : addr;
-    variable before, irq_before : natural;
+    variable before, irq_before, flush_before : natural;
     variable early_terminal_w, early_terminal_b : boolean := false;
     variable terminal_status : word;
   begin
@@ -439,18 +466,14 @@ begin
         index_words<=x"00000002"; length_words<=x"00000001"; wr<='1';
         wait until rising_edge(clk) and grant_wr='1'; tick; wr<='0';
         write_one(std_logic_vector(unsigned(chunk)+16));
-        irq_before:=irqs;
+        irq_before:=irqs; flush_before:=flush_requests;
         flush_done<='0';
         if pending_done=1 then
           done<='1'; tick; done<='0';
           wait until rising_edge(clk) and flush='1'; tick;
         end if;
         write_reg(CMD_REG,x"00000000");
-        for i in 1 to 16 loop
-          tick;
-          assert bank(STATUS_REG)=x"00000001" and irqs=irq_before
-            report "FULL command clear retired before the private cache" severity failure;
-        end loop;
+        hold_private_flush(flush_before, irq_before, "command clear");
         flush_done<='1';
         for i in 1 to 10 loop tick; end loop;
         assert bank(STATUS_REG)=x"00000000" and irqs=irq_before
@@ -537,25 +560,7 @@ begin
         write_one(x"00000000fffffff8"); write_one(x"0000000100000000",1);
         tick;
         if MODE=3 then
-          irq_before := irqs;
-          flush_done <= '0';
-          done <= '1'; tick; done <= '0';
-          for i in 1 to 32 loop
-            exit when flush='1';
-            tick;
-          end loop;
-          assert flush='1' report "FULL crossing did not request a private cache flush" severity failure;
-          -- Hold longer than the entire allowed post-acknowledgment response window.
-          for i in 1 to 31 loop
-            tick;
-            assert bank(STATUS_REG)=x"00000001" and irqs=irq_before
-              report "FULL crossing retired before the private cache flush" severity failure;
-          end loop;
-          flush_done <= '1';
-          for i in 1 to 8 loop tick; end loop;
-          assert bank(STATUS_REG)=x"00000002" and irqs=irq_before+1
-            report "FULL crossing did not retire on private cache completion" severity failure;
-          ack;
+          complete_job;
           report "PASS adjacent 4 GiB PT and data segments at the private L2 interface" severity note;
         else
           complete_job(0);
@@ -594,12 +599,10 @@ begin
       wait until rising_edge(clk) and conf='1'; tick;
       request_read(x"000001ff",x"00000002");
       req(std_logic_vector(unsigned(chunk)+4088)); reply(PREAMBLE_HEADER,(others=>'0'));
-      flush_done<='0'; before:=sent; irq_before:=irqs;
+      flush_done<='0'; before:=sent; irq_before:=irqs; flush_before:=flush_requests;
       reply(PREAMBLE_TAIL,x"1122334455667788",true);
       if MODE=3 then
-        wait until rising_edge(clk) and flush='1'; tick;
-        for i in 1 to 4 loop tick; end loop;
-        assert bank(STATUS_REG)=x"00000001" and irqs=irq_before report "fault reported before flush" severity failure;
+        hold_private_flush(flush_before, irq_before, "ERR");
       end if;
       flush_done<='1'; fault(before);
       -- Earlier writes can take effect before an out-of-bounds next entry

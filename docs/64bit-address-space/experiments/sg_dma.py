@@ -110,6 +110,11 @@ if args.memory_proxy and "PASS sparse backing" not in transcript:
     raise SystemExit("joint memory-proxy backing check did not execute")
 if args.adjacent_regions and "PASS adjacent 4 GiB" not in transcript:
     raise SystemExit("the adjacent-region coverage case did not execute")
+ordered_full = not args.ahb_fence and args.coherence == 3 and (
+    args.enable_fence or re.search(r"constant\s+CFG_CACHE_DMA_FENCE\s*:\s*integer\s*:=\s*1\s*;",
+                                   global_pkg.read_text(), re.IGNORECASE))
+if ordered_full and "PASS FULL early clear and clear during the DONE flush" not in transcript:
+    raise SystemExit("FULL command-clear coverage did not execute")
 for line in transcript.splitlines():
     if "Note: PASS" in line or "PASS sparse backing" in line:
         print(line)
