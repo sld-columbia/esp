@@ -2,6 +2,7 @@
  * Build: riscv64-unknown-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror -o init init.c */
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
+#include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -32,8 +33,6 @@ _Static_assert(PA_HI >= 0x800080000000ULL && PA_HI + 8 <= 0x8000c0000000ULL, "hi
 _Static_assert(PAT_A != PAT_B && PAT_A != PAT_C && PAT_B != PAT_C, "distinct patterns");
 
 static const unsigned char cells2[4] = { 0, 0, 0, 2 };
-static const unsigned char reg_lo[16] = { 0, 0, 0, 0, 0xa0, 0x20, 0, 0, 0, 0, 0, 0, 0x1f, 0xe0, 0, 0 };
-static const unsigned char reg_hi[16] = { 0, 0, 0x80, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0 };
 static const char compat[] = "eth,ariane-bare-dev"; /* sizeof includes the NUL */
 
 static int err(const char *what)
@@ -66,8 +65,45 @@ static int prop_is(const char *path, const void *want, size_t len)
 	}
 	return 1;
 }
+#ifdef ESP_TEST_TABLE_BASE
+#define POOL_BYTES 0x10000ULL
+static int table_gate(void)
+{
+    const uint64_t base = ESP_TEST_TABLE_BASE;
+    const uint64_t guard = base ^ (1ULL << 47);
+    char path[192];
+    uint32_t reg[4] = {htobe32(base >> 32), htobe32((uint32_t)base), 0, htobe32(POOL_BYTES)};
+    uint32_t guard_reg[] = {htobe32(guard >> 32), htobe32((uint32_t)guard), 0, htobe32(POOL_BYTES)};
+    snprintf(path, sizeof(path), RM "/sg-table-guard@%" PRIx64 "/reg", guard);
+    if (!prop_is(path, guard_reg, sizeof(guard_reg))) return 0;
+    snprintf(path, sizeof(path), RM "/sg-table-guard@%" PRIx64 "/no-map", guard);
+    if (!prop_is(path, "", 0)) return 0;
+    uint32_t phandle;
+    snprintf(path, sizeof(path), RM "/sg-table@%" PRIx64 "/reg", base);
+    if (!prop_is(path, reg, sizeof(reg))) return 0;
+    snprintf(path, sizeof(path), RM "/sg-table@%" PRIx64 "/no-map", base);
+    if (!prop_is(path, "", 0)) return 0;
+    snprintf(path, sizeof(path), RM "/sg-table@%" PRIx64 "/compatible", base);
+    if (!prop_is(path, "shared-dma-pool", sizeof("shared-dma-pool"))) return 0;
+    snprintf(path, sizeof(path), RM "/sg-table@%" PRIx64 "/phandle", base);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return err(path);
+    ssize_t len = read(fd, &phandle, sizeof(phandle));
+    if (close(fd) || len != sizeof(phandle) || !phandle) return 0;
+    return prop_is(DT "/soc/vecadd_rtl@60010000/memory-region", &phandle, sizeof(phandle)) &&
+           prop_is(DT "/soc/vecadd_rtl@60010000/memory-region-names", "sg-table", sizeof("sg-table"));
+}
+#endif
 static int dt_gate(void)
 {
+	uint32_t lo_size = 0x1fe00000, hi_size = 0x40000000;
+#ifdef ESP_TEST_TABLE_BASE
+	lo_size -= POOL_BYTES;
+	hi_size -= POOL_BYTES;
+	if (!table_gate()) return 0;
+#endif
+	uint32_t reg_lo[] = {0, htobe32(0xa0200000), 0, htobe32(lo_size)};
+	uint32_t reg_hi[] = {htobe32(0x8000), htobe32(0x80000000), 0, htobe32(hi_size)};
 	return prop_is(DT "/compatible", compat, sizeof compat) &
 	       prop_is(RM "/#address-cells", cells2, 4) & prop_is(RM "/#size-cells", cells2, 4) &
 	       prop_is(RM "/buffer@a0200000/no-map", "", 0) &
@@ -152,6 +188,11 @@ static int run(void)
 		ok = err("close /dev/mem");
 	return ok;
 }
+#ifdef ESP_TEST_VECADD
+#include "vecadd_direct.h"
+#include "vecadd_ioctl.h"
+#endif
+
 int main(void)
 {
 	struct utsname u;
@@ -171,6 +212,14 @@ int main(void)
 		dprintf(1, "init: gates passed (PID1, riscv64, live DT), starting bit-47 test\n");
 	ok = ok && run();
 	dprintf(1, ok ? "ESP_LINUX_PA48_PASS\n" : "ESP_LINUX_PA48_FAIL\n");
-	for (;;)
-		pause();
+#ifdef ESP_TEST_VECADD
+        ok = ok && vec_test();
+        dprintf(1, ok ? "ESP_LINUX_PA48_VECADD_PASS\n" : "ESP_LINUX_PA48_VECADD_FAIL\n");
+        if (ok) {
+                ok = ioctl_test();
+                dprintf(1, ok ? "ESP_LINUX_PA48_IOCTL_PASS\n" : "ESP_LINUX_PA48_IOCTL_FAIL\n");
+        }
+        else dprintf(1, "ESP_LINUX_PA48_IOCTL_NOT_RUN\n");
+#endif
+        for (;;) pause();
 }
