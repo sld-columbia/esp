@@ -25,12 +25,14 @@ mixed = native.replace("ROWS = 2", "ROWS = 3").replace(
     "TILE_1_1 = 3 misc IO", "TILE_1_1 = 3 misc IO\nTILE_2_0 = 4 acc NV_NVDLA  0 0 nvidia\nTILE_2_1 = 5 empty empty")
 cases = [
     ("pa32", legacy, None), ("ibex", ibex, None),
+    ("ibex-slm", ibex.replace("2 empty empty", "2 slm slm 0"), None),
     ("pa32-legacy-fence", legacy + "CONFIG_DMA_FENCE = n\n", None),
     ("pa32-caches", legacy.replace("#CONFIG_CACHE_EN is not set", "CONFIG_CACHE_EN = y"), None),
     ("invalid-wide-fence", wide + "CONFIG_DMA_FENCE = n\n", "requires the FPGA DMA completion fence"),
     ("invalid-fence", legacy + "CONFIG_DMA_FENCE = unknown\n", "specified once as y or n"),
     ("legacy-zero", legacy.replace("0 mem mem", "0 slm slm 0"), None),
     ("pa48", wide, None), ("pa48-third", third, None), ("pa48-2mem", two, None),
+    ("pa48-slm", wide.replace("2 empty empty", "2 slm slm 0"), None),
     ("pa48-caches", wide.replace("#CONFIG_CACHE_EN is not set", "CONFIG_CACHE_EN = y"), None),
     ("pa48-cva6", wide.replace("CPU_ARCH = ariane", "CPU_ARCH = cva6"), None),
     ("invalid-duplicate", wide + "CONFIG_PHYS_ADDR_BITS = 48\n", "specified once as 32 or 48"),
@@ -91,6 +93,11 @@ for name, config, failure in cases:
             print(f"SKIP {name} VHDL compilation: {xvhdl} unavailable")
         if name == "ibex":
             assert "ARCH_BITS : integer := 32;" in (pkg / "esp_global.vhd").read_text()
+        if name in ("ibex-slm", "legacy-zero", "pa48-slm"):
+            # For 256 KiB, word count depends on the CPU data width.
+            geometry = "16abits_32dbits 65536 32" if name == "ibex-slm" else "15abits_64dbits 32768 64"
+            assert (pkg / "slm_memgen.txt").read_text().strip() == (
+                f"slm_sram_be_{geometry} 1w:0r 0w:1r")
         if name == "legacy-zero":
             assert "DRAM_REGIONS : dram_region_array(1 to 0)" in (pkg / "esp_global.vhd").read_text()
         if width == 48:
