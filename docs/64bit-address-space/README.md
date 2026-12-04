@@ -26,3 +26,36 @@ The release matrix distinguishes real FPGA runs, complete processor simulations 
 The address generator test covers legacy and wide profiles. The SG socket tests exercise a logical transfer crossing 4 GiB and the memory-side proxy tests check AXI burst boundaries, delayed responses and outstanding reads. The FULL crossing test observes segmented addresses at the private L2 input. The connected cache tests check terminal CPU-visible data with actual native private caches and LLC.
 
 The PA48 qualification is FPGA-specific. Direct silicon evidence is scoped to the single-hart, single-vector-accelerator, single-home Ariane VCU118 example. The CVA6 cacheless full-system test exercises reset-ROM execution and independent bit-47 DDR accesses in RTL simulation. Wider physical widths and alternate boards require separate qualification.
+
+### Reproducing the RTL checks
+
+From an isolated ESP checkout, set `XILINX_VIVADO` to the Vivado installation and install the RTL vecadd design points as described in the board recipe. The following commands regenerate the configurations and run the memory-side AXI checks at both widths. The native and mixed accelerator cases print an explicit skip if vecadd is missing. With the design points installed the configuration suite has 27 cases.
+
+```sh
+set -eu
+run=$(mktemp -d)
+fixture=docs/64bit-address-space/experiments
+python3 "$fixture/address_config_test.py" "$run/config"
+for width in 32 48; do
+    python3 "$fixture/proxy_address_test.py" \
+        "$run/config/pa$width/socgen/esp/esp_global_sv.sv" "$width" \
+        "$run/proxy$width" --tool-dir "$XILINX_VIVADO/bin"
+done
+```
+
+The CVA6 reset-ROM test also checks real DRAM reads and write responses with its internal data cache disabled. It includes a deliberately aliased ROM. [CVA6 full-system replay](../../rtl/cores/tests/cva6_pa48/README.md).
+
+### Measured cost on the coherent VCU118 example
+
+Vivado 2023.2 implemented the same single-hart Ariane, native caches, vector-add and two-bank DDR design at 78.125 MHz. The configuration files differed only in `CONFIG_PHYS_ADDR_BITS`. Both include ordered DMA completion. LUTs, registers and BRAM are from the placed design; timing is from the routed design.
+
+| Resource or timing measurement | PA32 | PA48 | PA48 change |
+|---|---:|---:|---:|
+| CLB LUTs | 143,343 | 150,343 | +4.88% |
+| CLB registers | 145,158 | 149,102 | +2.72% |
+| BRAM tiles | 253 | 265 | +12 |
+| DSPs | 33 | 33 | 0 |
+| Worst setup slack | +0.492 ns | +0.339 ns | −0.153 ns |
+| Worst hold slack | +0.010 ns | +0.009 ns | −0.001 ns |
+
+Both builds met their clock constraints. The additional BRAM comprises 16 RAMB18 instances in LLC local memory, four in the CPU tile’s private cache and four in the accelerator tile’s private cache. In the connected cache tests, write grant to observed completion IRQ took 75 clocks for LLC, 75 for RECALL and 4,173 for FULL at each width. The counts include the test’s intentional backpressure and cache flush. These two builds characterize this configuration at its specified clock.
