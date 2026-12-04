@@ -62,7 +62,7 @@ struct esp_status esp_status;
 
 static irqreturn_t esp_irq(int irq, void *dev)
 {
-    struct esp_device *esp = dev_get_drvdata(dev);
+    struct esp_device *esp = dev;
     u32 status, error, done;
 
     if (esp->third_party) {
@@ -589,26 +589,17 @@ int esp_device_register(struct esp_device *esp, struct platform_device *pdev)
     mutex_init(&esp->lock);
     init_completion(&esp->completion);
 
-    rc = esp_create_cdev(esp, esp->number);
-    if (rc) goto out;
-
 #ifndef __sparc
-    esp->irq = of_irq_get(pdev->dev.of_node, 0);
+    rc = of_irq_get(pdev->dev.of_node, 0);
+    if (rc < 0) return rc;
+    if (!rc) return -ENXIO;
+    esp->irq = rc;
 #else
     esp->irq = pdev->archdata.irqs[0];
 #endif
-    rc = request_irq(esp->irq, esp_irq, IRQF_SHARED, "esp", esp->pdev);
-    if (rc) {
-        dev_info(esp->pdev, "cannot request IRQ number %d\n", esp->irq);
-        goto out_irq;
-    }
-
     res        = platform_get_resource(pdev, IORESOURCE_MEM, 0);
     esp->iomem = devm_ioremap_resource(&pdev->dev, res);
-    if (esp->iomem == NULL) {
-        dev_info(esp->pdev, "cannot map registers for I/O\n");
-        goto out_iomem;
-    }
+    if (IS_ERR(esp->iomem)) return PTR_ERR(esp->iomem);
 
     /* reset device and wait for it to complete */
     iowrite32be(0x0, esp->iomem + CMD_REG);
@@ -622,30 +613,39 @@ int esp_device_register(struct esp_device *esp, struct platform_device *pdev)
     dev_info(esp->pdev, "l2_size: %zu, llc_size %zu, llc_banks: %lu.\n", cache_l2_size,
              cache_llc_size, cache_llc_banks);
 
-    /* Add device to ESP devices list */
+    /* A pending or shared interrupt may run as soon as request_irq enables it. */
+    rc = request_irq(esp->irq, esp_irq, IRQF_SHARED, "esp", esp);
+    if (rc) {
+        dev_err(esp->pdev, "cannot request IRQ number %d\n", esp->irq);
+        return rc;
+    }
+
     spin_lock(&esp_devices_lock);
     list_add(&esp->list, &esp_devices);
     spin_unlock(&esp_devices_lock);
 
-    dev_info(esp->pdev, "device registered.\n");
-    platform_set_drvdata(pdev, esp);
-    return 0;
+    rc = esp_create_cdev(esp, esp->number);
+    if (rc) {
+        spin_lock(&esp_devices_lock);
+        list_del(&esp->list);
+        spin_unlock(&esp_devices_lock);
+        free_irq(esp->irq, esp);
+        return rc;
+    }
 
-out_iomem:
-    free_irq(esp->irq, esp->pdev);
-out_irq:
-    esp_destroy_cdev(esp, esp->number);
-out:
-    kfree(esp);
-    return rc;
+    platform_set_drvdata(pdev, esp);
+    dev_info(esp->pdev, "device registered.\n");
+    return 0;
 }
 EXPORT_SYMBOL_GPL(esp_device_register);
 
 void esp_device_unregister(struct esp_device *esp)
 {
-    list_del(&esp->list);
-    free_irq(esp->irq, esp->pdev);
     esp_destroy_cdev(esp, esp->number);
+    spin_lock(&esp_devices_lock);
+    list_del(&esp->list);
+    spin_unlock(&esp_devices_lock);
+    free_irq(esp->irq, esp);
     devm_iounmap(esp->pdev, esp->iomem);
     dev_info(esp->pdev, "device unregistered.\n");
 }
