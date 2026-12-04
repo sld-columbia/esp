@@ -9,6 +9,8 @@
 #include <sys/stat.h>
 #include <stdbool.h>
 #include <assert.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,11 +29,6 @@
 #define likely(cond)   __builtin_expect(!!(cond), 1)
 #define unlikely(cond) __builtin_expect(!!(cond), 0)
 
-#define atomic_read(ptr)   (*(__typeof__(*ptr) volatile *)(ptr))
-#define atomic_set(ptr, i) ((*(__typeof__(*ptr) volatile *)(ptr)) = (i))
-
-#define DIV_ROUND_UP(n, d) (((n) + (d)-1) / (d))
-
 #define min(x, y)                      \
     ({                                 \
         typeof(x) _min1 = (x);         \
@@ -40,7 +37,7 @@
         _min1 < _min2 ? _min1 : _min2; \
     })
 
-static int fd;
+static int fd = -1;
 static unsigned long chunk_log;
 static unsigned long chunk_size;
 static unsigned long chunk_mask;
@@ -48,102 +45,91 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int contig_init(void)
 {
-    int local_fd;
-    int rc = -1;
-
-    if (likely(atomic_read(&fd))) return 0;
-
-    local_fd = open(CONTIG_ALLOC_DEV, O_RDWR);
-    if (local_fd < 0) return -1;
+    int rc = 0;
 
     pthread_mutex_lock(&lock);
-
-    /* only assign fd to local_fd if nobody else has done it yet */
-    if (atomic_read(&fd)) {
-        if (close(local_fd) < 0) goto unlock;
+    if (fd < 0) {
+        int new_fd = open(CONTIG_ALLOC_DEV, O_RDWR);
+        if (new_fd < 0) { rc = -1; }
+        else if (ioctl(new_fd, CONTIG_IOC_CHUNK_LOG, &chunk_log) < 0 ||
+                 chunk_log >= sizeof(chunk_size) * CHAR_BIT) {
+            close(new_fd);
+            rc = -1;
+        }
+        else {
+            chunk_size = 1UL << chunk_log;
+            chunk_mask = ~(chunk_size - 1);
+            fd         = new_fd;
+        }
     }
-    else {
-        atomic_set(&fd, local_fd);
-    }
-
-    if (ioctl(fd, CONTIG_IOC_CHUNK_LOG, &chunk_log) < 0) goto unlock;
-    chunk_size = 1 << chunk_log;
-    chunk_mask = ~(chunk_size - 1);
-    rc         = 0;
-unlock:
     pthread_mutex_unlock(&lock);
     return rc;
 }
 
-void *contig_alloc(unsigned long size, contig_handle_t *handle)
+/* Length of the mapping of a buffer: all its chunks */
+static size_t contig_map_len(const struct contig_alloc_req *req)
+{
+    return (size_t)req->n * chunk_size;
+}
+
+static void *contig_do_alloc(const struct contig_alloc_params *params, unsigned long size,
+                             contig_handle_t *handle)
 {
     struct contig_alloc_req *req;
-    unsigned long flags = PROT_READ | PROT_WRITE;
+    int flags = PROT_READ | PROT_WRITE;
+    int err;
 
     if (unlikely(contig_init())) return NULL;
     req = calloc(1, sizeof(*req));
     if (unlikely(req == NULL)) return NULL;
-    req->n_max = DIV_ROUND_UP(size, chunk_size);
+    if (!size || (size - 1) / chunk_size >= UINT_MAX || size > SIZE_MAX - (chunk_size - 1)) {
+        errno = EINVAL;
+        goto err_arr;
+    }
+    req->n_max = 1 + (size - 1) / chunk_size;
 
     req->arr = calloc(req->n_max, sizeof(*req->arr));
     if (unlikely(req->arr == NULL)) goto err_arr;
 
-    req->size = size;
-
-    /* Default policy is get chunks in order */
-    req->params.policy             = CONTIG_ALLOC_PREFERRED;
-    req->params.pol.first.ddr_node = 0;
+    req->size   = size;
+    req->params = *params;
 
     if (ioctl(fd, CONTIG_IOC_ALLOC, req) < 0) goto err_ioctl;
 
-    req->mm = mmap(NULL, req->n * chunk_size, flags, MAP_SHARED, fd, req->arr[0]);
-    if (req->mm == MAP_FAILED) { goto err_mmap; }
+    req->mm = mmap(NULL, contig_map_len(req), flags, MAP_SHARED, fd, req->arr[0]);
+    if (req->mm == MAP_FAILED) goto err_mmap;
 
     *handle = (contig_handle_t)req;
     return req->mm;
 
 err_mmap:
-    if (munmap(req->mm, chunk_size)) fprintf(stderr, PFX "munmap failed for %p\n", req->mm);
+    /* Nothing is mapped: only the allocation made by the kernel is released */
+    err = errno;
+    if (ioctl(fd, CONTIG_IOC_FREE, &req->khandle))
+        fprintf(stderr, PFX "error: %s: cannot free unmapped buffer\n", __func__);
+    errno = err;
 err_ioctl:
     free(req->arr);
 err_arr:
     free(req);
     return NULL;
+}
+
+void *contig_alloc(unsigned long size, contig_handle_t *handle)
+{
+    /* Default policy is get chunks in order */
+    struct contig_alloc_params params = {
+        .policy             = CONTIG_ALLOC_PREFERRED,
+        .pol.first.ddr_node = 0,
+    };
+
+    return contig_do_alloc(&params, size, handle);
 }
 
 void *contig_alloc_policy(struct contig_alloc_params params, unsigned long size,
                           contig_handle_t *handle)
 {
-    struct contig_alloc_req *req;
-    unsigned long flags = PROT_READ | PROT_WRITE;
-
-    if (unlikely(contig_init())) return NULL;
-    req = calloc(1, sizeof(*req));
-    if (unlikely(req == NULL)) return NULL;
-    req->n_max = DIV_ROUND_UP(size, chunk_size);
-
-    req->arr = calloc(req->n_max, sizeof(*req->arr));
-    if (unlikely(req->arr == NULL)) goto err_arr;
-
-    req->size = size;
-
-    req->params = params;
-
-    if (ioctl(fd, CONTIG_IOC_ALLOC, req) < 0) goto err_ioctl;
-
-    req->mm = mmap(NULL, req->n * chunk_size, flags, MAP_SHARED, fd, req->arr[0]);
-    if (req->mm == MAP_FAILED) { goto err_mmap; }
-
-    *handle = (contig_handle_t)req;
-    return req->mm;
-
-err_mmap:
-    if (munmap(req->mm, chunk_size)) fprintf(stderr, PFX "munmap failed for %p\n", req->mm);
-err_ioctl:
-    free(req->arr);
-err_arr:
-    free(req);
-    return NULL;
+    return contig_do_alloc(&params, size, handle);
 }
 
 void contig_free(contig_handle_t handle)
@@ -155,12 +141,19 @@ void contig_free(contig_handle_t handle)
         fprintf(stderr, PFX "error: %s: cannot init contig\n", __func__);
         abort();
     }
+    /*
+     * Unmap all the chunks first: the mapping pins the buffer in the kernel,
+     * which recycles the chunks only when they are both unmapped and freed.
+     */
+    if (munmap(req->mm, contig_map_len(req))) {
+        fprintf(stderr, PFX "error: %s: munmap failed for %p\n", __func__, req->mm);
+        perror(NULL);
+    }
     if (ioctl(fd, CONTIG_IOC_FREE, &req->khandle)) {
         fprintf(stderr, PFX "error: %s: cannot free handle %p\n", __func__, handle);
         perror(NULL);
         abort();
     }
-    if (munmap(req->mm, chunk_size)) fprintf(stderr, PFX "munmap failed for %p\n", req->mm);
     free(req->arr);
     free(req);
 }

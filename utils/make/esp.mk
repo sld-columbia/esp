@@ -23,7 +23,7 @@ esp-defconfig: $(ESP_DEFCONFIG) $(ESP_CFG_BUILD)
 	cp $< .esp_config
 	$(QUIET_MAKE)$(MAKE) esp-config
 
-$(ESP_CFG_BUILD)/socmap.vhd: $(ESP_CFG_BUILD)/.esp_config $(GRLIB_CFG_BUILD)/grlib_config.vhd top.vhd Makefile
+$(ESP_CFG_BUILD)/socmap.vhd: $(ESP_CFG_BUILD)/.esp_config $(GRLIB_CFG_BUILD)/grlib_config.vhd top.vhd Makefile $(addprefix $(ESP_ROOT)/tools/socgen/,address_map.py socmap_gen.py soc.py)
 	$(QUIET_DIFF)echo "checking .esp_config..."
 	@cd $(ESP_CFG_BUILD); \
 	/usr/bin/diff .esp_config $(ESP_DEFCONFIG) -q > /dev/null; \

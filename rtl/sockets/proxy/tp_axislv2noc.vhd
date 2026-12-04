@@ -93,6 +93,7 @@ architecture rtl of tp_axislv2noc is
     addr_msb               : std_logic_vector(11 downto 0);
     hsize_msb              : std_ulogic;  -- Distinguishes HSIZE_WORD from HSIZE_DWORD.
     dst_is_mem             : std_ulogic;
+    dec_err                : std_ulogic;  -- unmapped/unsupported: answer DECERR locally
     -- NoC flits
     header                 : std_logic_vector(this_noc_flit_size - 1 downto 0);
     header_narrow          : misc_noc_flit_type;
@@ -124,6 +125,7 @@ architecture rtl of tp_axislv2noc is
     addr_msb               => (others => '0'),
     hsize_msb              => '0',
     dst_is_mem             => '0',
+    dec_err                => '0',
     header                 => (others => '0'),
     header_narrow          => (others => '0'),
     payload_address        => (others => '0'),
@@ -355,7 +357,29 @@ architecture rtl of tp_axislv2noc is
     size     : std_logic_vector(2 downto 0);
     addr     : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
     dst_is_mem : std_ulogic;
+    -- Rejected read: the response FSM returns `len` DECERR beats locally.
+    err        : std_ulogic;
+    len        : std_logic_vector(8 downto 0);
   end record outstanding_entry_type;
+
+  constant AXI_RESP_DECERR : std_logic_vector(1 downto 0) := "11";
+
+  -- Payload widths (flit minus preamble) bounding every address copy.
+  constant COH_PAYLOAD_WIDTH  : integer := this_noc_flit_size - PREAMBLE_WIDTH;
+  constant MISC_PAYLOAD_WIDTH : integer := MISC_NOC_FLIT_SIZE - PREAMBLE_WIDTH;
+
+  -- Number of leading DDR entries in mem_info. A proxy whose every port
+  -- targets memory (mem_axi_port = -1) without DMA retargeting is fed an
+  -- SLM-only list; all other instances carry the CFG_NMEM_TILE DDR tiles
+  -- first, optionally followed by SLM tiles.
+  function route_ddr_num return integer is
+  begin
+    if retarget_for_dma = 0 and mem_axi_port = -1 then
+      return 0;
+    end if;
+    return CFG_NMEM_TILE;
+  end function route_ddr_num;
+  constant MEM_DDR_NUM : integer := route_ddr_num;
 
   constant outstanding_entry_none : outstanding_entry_type := (
     valid      => '0',
@@ -363,7 +387,9 @@ architecture rtl of tp_axislv2noc is
     xindex     => 0,
     size       => (others => '0'),
     addr       => (others => '0'),
-    dst_is_mem => '0');
+    dst_is_mem => '0',
+    err        => '0',
+    len        => (others => '0'));
 
   type outstanding_array_type is array (0 to OUTSTANDING_DEPTH - 1) of outstanding_entry_type;
   signal outstanding_reg : outstanding_array_type;
@@ -380,7 +406,10 @@ architecture rtl of tp_axislv2noc is
     req_dma_write_header, req_dma_write_address, req_dma_write_length, req_dma_write_data,
     req_header, req_address, req_length, req_data,
     req_data_lsb, req_data_msb, req_data_ack,
-    req_commit);
+    req_commit,
+    -- Locally answered (DECERR) requests: accept AW/AR, drain W, drive B.
+    -- Rejected reads go through req_commit and are served by the response FSM.
+    req_err_addr, req_err_wdata, req_err_bresp);
   signal req_state, req_next : req_fsm_type;
 
   -- Latched once per read (see ot_seq), not read live from ot_alloc_idx:
@@ -393,13 +422,16 @@ architecture rtl of tp_axislv2noc is
   -- DMA_TRAN_ID to a slot, streams data to somi.r.* with that slot's id.
   -- rsp_drop defensively consumes an unmatched response to its tail; with
   -- the same-id guard and slot-free-on-tail this should never fire.
-  type rsp_fsm_type is (rsp_idle, rsp_data, rsp_drop);
+  type rsp_fsm_type is (rsp_idle, rsp_data, rsp_drop, rsp_err);
   signal rsp_state, rsp_next : rsp_fsm_type;
   signal rsp_active_valid_reg : std_ulogic;
   signal rsp_active_idx_reg   : outstanding_idx_t;
   signal load_rsp_active      : std_ulogic;
   signal load_rsp_active_idx  : outstanding_idx_t;
   signal clear_rsp_active     : std_ulogic;
+  -- R beats still owed for the rejected read being answered in rsp_err.
+  signal rsp_err_beats_reg    : unsigned(8 downto 0);
+  signal rsp_err_step         : std_ulogic;
 
   -- One-cycle control strobes for the outstanding table sequential block.
   signal push_outstanding         : std_ulogic;
@@ -432,6 +464,8 @@ begin  -- rtl
   make_packet: process (mosi, local_y, local_x)
     variable tran : transaction_type;
     variable adj_mem_axi_port : integer range 0 to NAHBSLV - 1;
+    variable envelope : noc_axi_envelope_t;
+    variable route    : noc_mem_route_t;
   begin  -- process make_packet
 
     -- Default
@@ -485,7 +519,8 @@ begin  -- rtl
     -- TODO: support larger address space / regions
     tran.addr_msb := tran.addr(GLOB_PHYS_ADDR_BITS - 1 downto GLOB_PHYS_ADDR_BITS - 12);
 
-    if mem_num /= 1 then
+    -- Legacy 12-bit BAR match; wider systems select the destination below.
+    if mem_num /= 1 and GLOB_PHYS_ADDR_BITS <= 32 then
       for i in 0 to mem_num - 1 loop
         -- Need to match which memory split is selected
         if ((tran.addr_msb xor conv_std_logic_vector(mem_info(i).haddr, 12))
@@ -507,6 +542,37 @@ begin  -- rtl
     else
       tran.mem_x := slv_x;
       tran.mem_y := slv_y;
+    end if;
+
+    -- Full-address destination selection: classify the whole burst envelope.
+    -- Memory requests must sit in one DRAM region or one low (SLM) BAR, so
+    -- every beat/WSTRB segment of the burst shares the same destination;
+    -- remote-slave requests must lie below 4 GiB. Anything else is answered
+    -- with DECERR.
+    if GLOB_PHYS_ADDR_BITS > 32 then
+      envelope := noc_axi_envelope(tran.addr, tran.len, tran.size, tran.burst);
+      -- DMA read packets carry a full RV64 word per requested beat. A single
+      -- narrow AXI read can select its lanes from that word. Multiple narrow
+      -- beats have a different stride and cannot use this packet encoding.
+      if retarget_for_dma = 1 and tran.dst_is_mem = '1' and tran.write = '0' then
+        if tran.size /= HSIZE_DWORD and unsigned(tran.len) = 1 and envelope.valid then
+          tran.addr(2 downto 0) := "000";
+          envelope := noc_axi_envelope(tran.addr, tran.len, HSIZE_DWORD, tran.burst);
+        elsif tran.size /= HSIZE_DWORD or tran.addr(2 downto 0) /= "000" then
+          envelope.valid := false;
+        end if;
+      end if;
+      if tran.dst_is_mem = '1' then
+        route := noc_mem_route(mem_info, mem_num, MEM_DDR_NUM, envelope.first, envelope.last);
+        if envelope.valid and route.valid and noc_addr_fits(tran.addr, COH_PAYLOAD_WIDTH) then
+          tran.mem_x := route.x;
+          tran.mem_y := route.y;
+        else
+          tran.dec_err := '1';
+        end if;
+      elsif not (envelope.valid and noc_low_range(envelope.first, envelope.last)) then
+        tran.dec_err := '1';
+      end if;
     end if;
 
     -- Set message type
@@ -565,10 +631,12 @@ begin  -- rtl
 
     -- Set address
     tran.payload_address(this_noc_flit_size-1 downto this_noc_flit_size-PREAMBLE_WIDTH) := PREAMBLE_BODY;
-    tran.payload_address(GLOB_PHYS_ADDR_BITS - 1 downto 0) := tran.addr;
+    -- Explicit resize bounded by the payload width; requests whose address
+    -- does not fit were flagged dec_err above and never reach the NoC.
+    tran.payload_address(COH_PAYLOAD_WIDTH - 1 downto 0) := noc_addr_to_payload(tran.addr, COH_PAYLOAD_WIDTH);
 
     tran.payload_address_narrow(MISC_NOC_FLIT_SIZE-1 downto MISC_NOC_FLIT_SIZE-PREAMBLE_WIDTH) := PREAMBLE_BODY;
-    tran.payload_address_narrow(MISC_NOC_FLIT_SIZE - PREAMBLE_WIDTH - 1 downto 0) := tran.addr(MISC_NOC_FLIT_SIZE - PREAMBLE_WIDTH - 1 downto 0);
+    tran.payload_address_narrow(MISC_PAYLOAD_WIDTH - 1 downto 0) := noc_addr_to_payload(tran.addr, MISC_PAYLOAD_WIDTH);
 
     -- Set length
     if tran.write = '1' then
@@ -678,7 +746,7 @@ begin  -- rtl
 
     addr_v := (others => '0');
     addr_v(this_noc_flit_size-1 downto this_noc_flit_size-PREAMBLE_WIDTH) := PREAMBLE_BODY;
-    addr_v(GLOB_PHYS_ADDR_BITS - 1 downto 0) := active_addr;
+    addr_v(COH_PAYLOAD_WIDTH - 1 downto 0) := noc_addr_to_payload(active_addr, COH_PAYLOAD_WIDTH);
 
     addr_n_v := (others => '0');
     addr_n_v(MISC_NOC_FLIT_SIZE-1 downto MISC_NOC_FLIT_SIZE-PREAMBLE_WIDTH) := PREAMBLE_BODY;
@@ -764,7 +832,7 @@ begin  -- rtl
 
     addr_v := (others => '0');
     addr_v(this_noc_flit_size-1 downto this_noc_flit_size-PREAMBLE_WIDTH) := PREAMBLE_BODY;
-    addr_v(GLOB_PHYS_ADDR_BITS - 1 downto 0) := rmw_addr_aligned;
+    addr_v(COH_PAYLOAD_WIDTH - 1 downto 0) := noc_addr_to_payload(rmw_addr_aligned, COH_PAYLOAD_WIDTH);
     rmw_read_address_flit <= addr_v;
     rmw_write_address_flit <= addr_v;
 
@@ -810,7 +878,7 @@ begin  -- rtl
 
     addr_v := (others => '0');
     addr_v(this_noc_flit_size-1 downto this_noc_flit_size-PREAMBLE_WIDTH) := PREAMBLE_BODY;
-    addr_v(GLOB_PHYS_ADDR_BITS - 1 downto 0) := beat_addr_reg;
+    addr_v(COH_PAYLOAD_WIDTH - 1 downto 0) := noc_addr_to_payload(beat_addr_reg, COH_PAYLOAD_WIDTH);
     dma_write_address_flit <= addr_v;
 
     len_v := (others => '0');
@@ -1107,7 +1175,9 @@ begin  -- rtl
         -- Sample next transaction when allowed.
         if selected = '1' and issue_ok = '1' then
           sample_flits <= '1';
-          if transaction.write = '1' and transaction.dst_is_mem = '1' then
+          if transaction.dec_err = '1' then
+            req_next <= req_err_addr;
+          elsif transaction.write = '1' and transaction.dst_is_mem = '1' then
             req_next <= req_wait_wdata;
           else
             req_next <= req_header;
@@ -1263,6 +1333,11 @@ begin  -- rtl
         -- response FSM at this side can match the echoed ID back to a
         -- slot). For writes we still stamp the field but it's never
         -- consumed (writes carry no NoC response).
+        -- pragma translate_off
+        assert transaction_reg.dec_err = '0'
+          report "tp_axislv2noc: rejected request reached the NoC send path"
+          severity failure;
+        -- pragma translate_on
         header_with_id := active_header;
         header_with_id(DMA_TRAN_ID_MSB downto DMA_TRAN_ID_LSB) := txn_id_v;
         if transaction_reg.dst_is_mem = '1' then
@@ -1431,7 +1506,9 @@ begin  -- rtl
         if mst_bready = '1' then
           if selected = '1' and issue_ok = '1' then
             sample_flits <= '1';
-            if transaction.write = '1' and transaction.dst_is_mem = '1' then
+            if transaction.dec_err = '1' then
+              req_next <= req_err_addr;
+            elsif transaction.write = '1' and transaction.dst_is_mem = '1' then
               req_next <= req_wait_wdata;
             else
               req_next <= req_header;
@@ -1458,12 +1535,39 @@ begin  -- rtl
           xindex     => transaction_reg.xindex,
           size       => transaction_reg.size,
           addr       => transaction_reg.addr,
-          dst_is_mem => transaction_reg.dst_is_mem);
+          dst_is_mem => transaction_reg.dst_is_mem,
+          err        => transaction_reg.dec_err,
+          len        => transaction_reg.len);
         -- Returns to idle rather than re-sampling here, so the next read
         -- sees outstanding_reg already updated; sampling now would latch a
         -- stale ot_alloc_idx and alias this slot. One cycle of overhead;
         -- latency dominates, so throughput is unaffected.
         req_next <= req_idle;
+
+      when req_err_addr =>
+        -- Accept the address beat of a rejected request (AxVALID is still
+        -- held from sampling); nothing is sent to the NoC.
+        if transaction_reg.write = '1' then
+          req_somi(transaction_reg.xindex).aw.ready <= '1';
+          req_next <= req_err_wdata;
+        else
+          req_somi(transaction_reg.xindex).ar.ready <= '1';
+          req_next <= req_commit;
+        end if;
+
+      when req_err_wdata =>
+        -- Drain the write data up to WLAST.
+        slv_ready_v := '1';
+        if mosi(transaction_reg.xindex).w.valid = '1' and mosi(transaction_reg.xindex).w.last = '1' then
+          req_next <= req_err_bresp;
+        end if;
+
+      when req_err_bresp =>
+        req_somi(transaction_reg.xindex).b.valid <= '1';
+        req_somi(transaction_reg.xindex).b.resp  <= AXI_RESP_DECERR;
+        if mst_bready = '1' then
+          req_next <= req_idle;
+        end if;
 
       when others =>
         req_next <= req_idle;
@@ -1480,7 +1584,8 @@ begin  -- rtl
   -- On a header flit, extracts get_dma_tran_id and either matches a slot
   -- (rsp_data) or drops the response (rsp_drop, defensive).
   rsp_roundtrip: process (rsp_state, coherence_rsp_rcv_data_out, coherence_rsp_rcv_empty,
-                          outstanding_reg, rsp_active_valid_reg, rsp_active_idx_reg, mosi)
+                          outstanding_reg, rsp_active_valid_reg, rsp_active_idx_reg, mosi,
+                          rsp_err_beats_reg)
     variable rsp_id_v         : dma_tran_id_type;
     variable rsp_id_int       : integer range 0 to (2**DMA_TRAN_ID_WIDTH) - 1;
     variable match_v          : std_ulogic;
@@ -1488,6 +1593,8 @@ begin  -- rtl
     variable rsp_preamble_v   : noc_preamble_type;
     variable mst_ready_v      : std_ulogic;
     variable any_outstanding_v : std_ulogic;
+    variable err_found_v      : std_ulogic;
+    variable err_idx_v        : outstanding_idx_t;
   begin
     rsp_next               <= rsp_state;
     load_rsp_active        <= '0';
@@ -1496,6 +1603,7 @@ begin  -- rtl
     free_outstanding       <= '0';
     free_outstanding_idx   <= rsp_active_idx_reg;
     rsp_coh_rsp_rdreq      <= '0';
+    rsp_err_step           <= '0';
 
     -- Default rsp_somi. Drive r.* based on the active slot when valid, so
     -- the AXI master sees the correct r.id even mid-burst. Also initialize
@@ -1537,7 +1645,21 @@ begin  -- rtl
       when rsp_idle =>
         -- Look for an incoming header on the DMA response queue. Match
         -- by DMA_TRAN_ID against the outstanding table.
-        if coherence_rsp_rcv_empty = '0' then
+        -- Rejected reads carry no NoC response and are answered first, so no
+        -- `err` slot is ever live while a NoC header is matched below.
+        err_found_v := '0';
+        err_idx_v   := 0;
+        for i in OUTSTANDING_DEPTH - 1 downto 0 loop
+          if outstanding_reg(i).valid = '1' and outstanding_reg(i).err = '1' then
+            err_found_v := '1';
+            err_idx_v   := i;
+          end if;
+        end loop;
+        if err_found_v = '1' then
+          load_rsp_active     <= '1';
+          load_rsp_active_idx <= err_idx_v;
+          rsp_next            <= rsp_err;
+        elsif coherence_rsp_rcv_empty = '0' then
           rsp_id_v := get_dma_tran_id(
             dma_noc_flit_type(coherence_rsp_rcv_data_out(DMA_NOC_FLIT_SIZE - 1 downto 0)));
           rsp_id_int := to_integer(unsigned(rsp_id_v));
@@ -1605,6 +1727,29 @@ begin  -- rtl
           end if;
         end if;
 
+      when rsp_err =>
+        -- DECERR for a rejected read: one R beat per requested beat, RLAST
+        -- on the final one, then free the slot.
+        for i in 0 to nmst - 1 loop
+          rsp_somi(i).r.resp <= AXI_RESP_DECERR;
+          rsp_somi(i).r.data <= (others => '0');
+          if i = outstanding_reg(rsp_active_idx_reg).xindex then
+            rsp_somi(i).r.valid <= '1';
+            if rsp_err_beats_reg = 1 then
+              rsp_somi(i).r.last <= '1';
+            end if;
+          end if;
+        end loop;
+        if mst_ready_v = '1' then
+          rsp_err_step <= '1';
+          if rsp_err_beats_reg = 1 then
+            free_outstanding     <= '1';
+            free_outstanding_idx <= rsp_active_idx_reg;
+            clear_rsp_active     <= '1';
+            rsp_next             <= rsp_idle;
+          end if;
+        end if;
+
       when rsp_drop =>
         -- Defensive: consume the unmatched packet to its tail and idle.
         if coherence_rsp_rcv_empty = '0' then
@@ -1636,6 +1781,7 @@ begin  -- rtl
       transaction_reg      <= transaction_none;
       rsp_active_valid_reg <= '0';
       rsp_active_idx_reg   <= 0;
+      rsp_err_beats_reg    <= (others => '0');
       aw_accepted          <= '0';
       wdata_valid          <= '0';
       wdata_reg            <= (others => '0');
@@ -1722,8 +1868,12 @@ begin  -- rtl
       end if;
 
       -- Response-active-slot register.
+      if rsp_err_step = '1' then
+        rsp_err_beats_reg <= rsp_err_beats_reg - 1;
+      end if;
       if load_rsp_active = '1' then
         rsp_active_idx_reg   <= load_rsp_active_idx;
+        rsp_err_beats_reg    <= unsigned(outstanding_reg(load_rsp_active_idx).len);
         rsp_active_valid_reg <= '1';
       elsif clear_rsp_active = '1' then
         rsp_active_valid_reg <= '0';

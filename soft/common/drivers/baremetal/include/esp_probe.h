@@ -82,6 +82,9 @@ struct esp_device {
     long long unsigned addr;
     unsigned compat;
     char name[DEVNAME_MAX_LEN];
+    /* DMA capabilities from the device tree; both zero on legacy (32-bit) engines */
+    unsigned dma_address_bits;
+    unsigned sg_entry_bytes;
 };
 
 extern const char *const coherence_label[5];
@@ -93,6 +96,13 @@ int probe(struct esp_device **espdevs, unsigned vendor, unsigned devid, const ch
 unsigned ioread32(struct esp_device *dev, unsigned offset);
 void iowrite32(struct esp_device *dev, unsigned offset, unsigned payload);
 void esp_flush(int coherence);
+/*
+ * Check that the page table and its nchunk chunks of size 2^chunk_shift are
+ * addressable by the device and write the page table address. The entries of
+ * ptable are pointers to the chunks (bus address == CPU address).
+ * Returns 0 on success, -1 if nothing was written.
+ */
+int esp_set_ptable(struct esp_device *dev, void *ptable, unsigned nchunk, unsigned chunk_shift);
 void esp_p2p_init(struct esp_device *dev, struct esp_device *srcs, unsigned nsrcs);
 void esp_set_acc_yx_table(struct esp_device *dev, struct esp_device *srcs, unsigned nsrcs);
 

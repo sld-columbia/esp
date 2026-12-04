@@ -1001,6 +1001,22 @@ begin  -- architecture rtl of l2_wrapper
   end process fsms_state_update;
 
   ahb_frontend_gen: if GLOB_CPU_AXI = 0 generate
+    signal snapshot_stale, snoop_matches_buffer : std_ulogic;
+  begin
+    snoop_matches_buffer <= '1' when inval_valid = '1' and
+      inval_data_addr(LINE_RANGE_HI downto LINE_RANGE_LO) = load_alloc_reg.addr else '0';
+    process(clk, rst)
+    begin
+      if rst = '0' then snapshot_stale <= '0';
+      elsif rising_edge(clk) then
+        if cpu_req_valid = '1' and cpu_req_ready = '1' and cpu_req_data_cpu_msg(1) = '0' then
+          if inval_valid = '1' and inval_data_addr(LINE_RANGE_HI downto LINE_RANGE_LO) =
+              cpu_req_data_addr(LINE_RANGE_HI downto LINE_RANGE_LO) then snapshot_stale <= '1';
+          else snapshot_stale <= '0'; end if;
+        elsif snoop_matches_buffer = '1' then snapshot_stale <= '1';
+        end if;
+      end if;
+    end process;
     -- Set unused AXI outputs
     -- aw
     somi.aw.ready <= '0';
@@ -1027,10 +1043,10 @@ begin  -- architecture rtl of l2_wrapper
     -- Set L2 cache bresp channel as always ready
     bresp_ready <= '1';
 
-    ace_req.ac.addr  <= (others => '0');
-    ace_req.ac.prot  <= (others => '0');
-    ace_req.ac.snoop <= (others => '0');
-    ace_req.ac.valid <= '0';
+    unused_snoop: if GLOB_CPU_ARCH /= leon3 or CFG_CACHE_DMA_FENCE = 0 generate
+      ace_req <= ace_req_none;
+    end generate;
+
 
 -------------------------------------------------------------------------------
 -- FSM: Bridge from AHB slave to L2 cache frontend input
@@ -1038,7 +1054,7 @@ begin  -- architecture rtl of l2_wrapper
   fsm_ahbs : process (ahbsi, flush, ahbs_reg,
                       cpu_req_ready, flush_ready, flush_due,
                       rd_rsp_valid, rd_rsp_data_line, load_alloc_reg,
-                      inv_fifo_full)
+                      inv_fifo_full, snapshot_stale, snoop_matches_buffer)
 
     variable reg           : ahbs_reg_type;
     variable alloc_reg     : load_alloc_reg_type;
@@ -1208,7 +1224,9 @@ begin  -- architecture rtl of l2_wrapper
           elsif valid_ahb_req = '1' then
             if ahbsi.hwrite = '0' then
 
-              if load_alloc_reg.addr = ahbsi.haddr(LINE_RANGE_HI downto LINE_RANGE_LO) then
+              if (CFG_CACHE_DMA_FENCE = 0 or (ahbsi.htrans = HTRANS_SEQ and
+                snapshot_stale = '0' and snoop_matches_buffer = '0')) and
+               load_alloc_reg.addr = ahbsi.haddr(LINE_RANGE_HI downto LINE_RANGE_LO) then
 
                 reg.state := load_alloc;
 
@@ -1242,30 +1260,70 @@ begin  -- architecture rtl of l2_wrapper
 
       -- LOAD_ALLOC
       when load_alloc =>
+        if CFG_CACHE_DMA_FENCE /= 0 and (snapshot_stale = '1' or snoop_matches_buffer = '1') then
+          -- This AHB data phase overlaps a snoop to the buffered line. Stall
+          -- the bus and fetch the beat again at its saved address.
+          ahbso.hready <= '0';
+          reg.state := load_req;
+        else
 
-        ahbso.hrdata <= read_from_line(reg.haddr, load_alloc_reg.line);
-        ahbso.hready <= '1';
+          ahbso.hrdata <= read_from_line(reg.haddr, load_alloc_reg.line);
+          ahbso.hready <= '1';
 
-        cpu_req_data_cpu_msg <= ahbsi.hwrite & ahbsi.hmastlock;
-        cpu_req_data_hsize   <= ahbsi.hsize;
-        cpu_req_data_hprot   <= '0' & ahbsi.hprot(0);
-        cpu_req_data_addr    <= ahbsi.haddr;
+          cpu_req_data_cpu_msg <= ahbsi.hwrite & ahbsi.hmastlock;
+          cpu_req_data_hsize   <= ahbsi.hsize;
+          cpu_req_data_hprot   <= '0' & ahbsi.hprot(0);
+          cpu_req_data_addr    <= ahbsi.haddr;
 
-        reg.cpu_msg := ahbsi.hwrite & ahbsi.hmastlock;
-        reg.hsize   := ahbsi.hsize;
-        reg.hprot   := '0' & ahbsi.hprot(0);
-        reg.haddr   := ahbsi.haddr;
+          reg.cpu_msg := ahbsi.hwrite & ahbsi.hmastlock;
+          reg.hsize   := ahbsi.hsize;
+          reg.hprot   := '0' & ahbsi.hprot(0);
+          reg.haddr   := ahbsi.haddr;
 
-        if (flush_due = '1' and not (ahbsi.hprot(0) = '0' and valid_ahb_req = '1') and ahbsi.hmastlock = '0') then
+          if (flush_due = '1' and not (ahbsi.hprot(0) = '0' and valid_ahb_req = '1') and ahbsi.hmastlock = '0') then
 
-          flush_valid <= '1';
+            flush_valid <= '1';
 
-          if valid_ahb_req = '1' then
+            if valid_ahb_req = '1' then
 
-            if flush_ready = '0' then
-              reg.state := flush_req;
+              if flush_ready = '0' then
+                reg.state := flush_req;
+              else
+                reg.state := mem_req;
+              end if;
+
             else
-              reg.state := mem_req;
+
+              reg.state := idle;
+
+            end if;
+
+          elsif valid_ahb_req = '1' then
+
+            if ahbsi.hwrite = '0' then
+
+              if (CFG_CACHE_DMA_FENCE = 0 or (ahbsi.htrans = HTRANS_SEQ and
+                  snapshot_stale = '0' and snoop_matches_buffer = '0')) and
+                 load_alloc_reg.addr = ahbsi.haddr(LINE_RANGE_HI downto LINE_RANGE_LO) then
+
+                reg.state := load_alloc;
+
+              else
+
+                cpu_req_valid  <= '1';
+                alloc_reg.addr := ahbsi.haddr(LINE_RANGE_HI downto LINE_RANGE_LO);
+
+                if cpu_req_ready = '1' then
+                  reg.state := load_rsp;
+                else
+                  reg.state := load_req;
+                end if;
+              end if;
+
+            else
+
+              reg.state := store_req;
+
             end if;
 
           else
@@ -1273,39 +1331,7 @@ begin  -- architecture rtl of l2_wrapper
             reg.state := idle;
 
           end if;
-
-        elsif valid_ahb_req = '1' then
-
-          if ahbsi.hwrite = '0' then
-
-            if load_alloc_reg.addr = ahbsi.haddr(LINE_RANGE_HI downto LINE_RANGE_LO) then
-
-              reg.state := load_alloc;
-
-            else
-
-              cpu_req_valid  <= '1';
-              alloc_reg.addr := ahbsi.haddr(LINE_RANGE_HI downto LINE_RANGE_LO);
-
-              if cpu_req_ready = '1' then
-                reg.state := load_rsp;
-              else
-                reg.state := load_req;
-              end if;
-            end if;
-
-          else
-
-            reg.state := store_req;
-
-          end if;
-
-        else
-
-          reg.state := idle;
-
         end if;
-
 
       -- STORE REQUEST
       -- TODO: we don't check for htrans = HTRANS_BUSY because Leon3 never sets
@@ -1428,7 +1454,22 @@ begin  -- architecture rtl of l2_wrapper
     ahbmo.haddr      <= (others => '0');
   end generate ahb_no_inval_gen;
 
-  ahb_inval_gen: if GLOB_CPU_ARCH /= ibex generate
+  leon_retire: if GLOB_CPU_ARCH = leon3 and CFG_CACHE_DMA_FENCE /= 0 generate
+    ace_req.ac.addr <= inval_data_addr;
+    ace_req.ac.prot <= "001";
+    ace_req.ac.snoop <= XSNOOP_MAKEINVALID;
+    ace_req.ac.valid <= inval_valid;
+    inval_ready <= inval_valid and ace_resp.ac.ready;
+    inv_fifo_wrreq <= '0';
+    inv_fifo_rdreq <= '0';
+    inv_fifo_data_in_addr <= (others => '0');
+    inv_fifo_data_in_hprot <= (others => '0');
+    ahbmo.hbusreq <= '0';
+    ahbmo.hlock <= '0';
+    ahbmo.haddr <= (others => '0');
+    ahbmo.htrans <= HTRANS_IDLE;
+  end generate;
+  ahb_inval_gen: if GLOB_CPU_ARCH /= ibex and CFG_CACHE_DMA_FENCE = 0 generate
     -- put writes of invalidate addresses coming from the L2 cache into a FIFO
     inval_ready      <= inval_valid when inv_fifo_full = '0' else '0';  -- ADD
     inv_fifo_wrreq   <= inval_valid when inv_fifo_full = '0' else '0';  -- ADD
@@ -2334,140 +2375,41 @@ end process fsm_fwd_out;
         end if;
 
 
-      -- LOAD RESPONSE
-      when load_rsp =>
-        rd_rsp_ready <= mosi.r.ready;
-
-        alloc_reg.line := rd_rsp_data_line;
-
-        if rd_rsp_valid = '1' then
-          somi.r.data <= read_from_line(reg.haddr, rd_rsp_data_line);
+      -- Returning a line and streaming additional beats from that line use
+      -- the same AXI transaction state. Inter-transaction reuse is unsafe
+      -- after a peer has invalidated this CPU's cached copy.
+      when load_rsp | load_alloc =>
+        if ahbs_reg.state = load_alloc then
+          somi.r.data <= read_from_line(reg.haddr, load_alloc_reg.line);
           somi.r.valid <= '1';
-        end if;
-
-        if rd_rsp_valid = '1' and mosi.r.ready = '1' then
-
-          if xreg.len = axi_len_zero then
-            somi.r.last <= '1';
-
-            if valid_axi_req = '1' then
-              if mosi.aw.valid = '0' then
-                reg.cpu_msg := '0' & mosi.ar.lock;
-                reg.hsize   := mosi.ar.size;
-                reg.hprot   := '0' & not mosi.ar.prot(2);
-                reg.haddr   := mosi.ar.addr;
-                reg.dcs_en  := mosi.ar.user(7);
-                reg.use_owner_pred := mosi.ar.user(6);
-                reg.dcs     := mosi.ar.user(5 downto 4);
-                reg.pred_cid:= mosi.ar.user(3 downto 0);
-                xreg.id     := mosi.ar.id;
-                xreg.len    := mosi.ar.len;
-                xreg.lock   := mosi.ar.lock;
-                xreg.cache  := mosi.ar.cache;
-                if USE_SPANDEX /= 0 then
-                    xreg.atop   := (others => '0');
-                else
-                    xreg.atop   := mosi.ar.user(5 downto 0);
-                end if;
-                xreg.aq     := '0';
-                xreg.rl     := '0';
-
-                somi.ar.ready <= '1';
-              else
-                reg.cpu_msg := '1' & mosi.aw.lock;
-                reg.hsize   := mosi.aw.size;
-                reg.hprot   := '0' & not mosi.aw.prot(2);
-                reg.haddr   := mosi.aw.addr;
-                reg.dcs_en  := mosi.aw.user(7);
-                reg.use_owner_pred := mosi.aw.user(6);
-                reg.dcs     := mosi.aw.user(5 downto 4);
-                reg.pred_cid:= mosi.aw.user(3 downto 0);
-                xreg.id     := mosi.aw.id;
-                xreg.len    := mosi.aw.len;
-                xreg.lock   := mosi.aw.lock;
-                xreg.cache  := mosi.aw.cache;
-                xreg.atop   := mosi.aw.atop;
-                xreg.aq     := mosi.aw.user(9);
-                xreg.rl     := mosi.aw.user(8);
-
-                somi.aw.ready <= '1';
-              end if;
-
-            end if;
-
-          else
-
-            valid_axi_req := '1';
-
+        else
+          rd_rsp_ready <= mosi.r.ready;
+          alloc_reg.line := rd_rsp_data_line;
+          if rd_rsp_valid = '1' then
+            somi.r.data <= read_from_line(reg.haddr, rd_rsp_data_line);
+            somi.r.valid <= '1';
           end if;
-
-          if flush_due = '1' and xreg.lock = '0' and
-            not (reg.hprot(0) = '0' and valid_axi_req = '1') then
-
-            flush_valid <= '1';
-
-            if valid_axi_req = '1' then
-              if flush_ready = '0' then
-                reg.state := flush_req;
-              else
-                reg.state := mem_req;
-              end if;
-            else
+        end if;
+        if CFG_CACHE_DMA_FENCE /= 0 then
+          if axi_reg.len = axi_len_zero then
+            somi.r.last <= '1';
+          end if;
+          if mosi.r.ready = '1' and (ahbs_reg.state = load_alloc or rd_rsp_valid = '1') then
+            if axi_reg.len = axi_len_zero then
+              -- The next AR gets a fresh L2 lookup through the idle state.
               reg.state := idle;
-            end if;
-
-          elsif valid_axi_req = '1' then
-
-            if mosi.aw.valid = '0' or xreg.len /= axi_len_zero then
-
+            else
+              reg.haddr := reg.haddr + addr_incr(reg.hsize);
+              xreg.len := xreg.len - 1;
               if load_alloc_reg.addr = reg.haddr(LINE_RANGE_HI downto LINE_RANGE_LO) then
-
                 reg.state := load_alloc;
-
               else
-
-                cpu_req_valid  <= '1';
                 alloc_reg.addr := reg.haddr(LINE_RANGE_HI downto LINE_RANGE_LO);
-
-                if cpu_req_ready = '1' then
-                  reg.state := load_rsp;
-                else
-                  reg.state := load_req;
-                end if;
+                reg.state := load_req;
               end if;
-
-            else
-
-              reg.state := store_req;
-
             end if;
-
-          else
-
-            reg.state := idle;
-
           end if;
-
-          if xreg.len /= axi_len_zero then
-            reg.haddr := reg.haddr + addr_incr(reg.hsize);
-            xreg.len := xreg.len - 1;
-          end if;
-
-        end if;
-
-
-      -- LOAD_ALLOC
-      -- TODO: invalidate load_alloc if invalidation is issued for the same
-      -- cache line cached in the read buffer. (never happens on AHB w/ Leon3
-      -- because L1 always reads a full line with HTRANS set to HTRANS_SEQ, so
-      -- the bus arbiter won't allow the invalidation to go through becore the
-      -- entire read buffer has been read.
-      when load_alloc =>
-
-        somi.r.data <= read_from_line(reg.haddr, load_alloc_reg.line);
-        somi.r.valid <= '1';
-
-        if mosi.r.ready = '1' then
+        elsif mosi.r.ready = '1' and (ahbs_reg.state = load_alloc or rd_rsp_valid = '1') then
 
           if xreg.len = axi_len_zero then
             somi.r.last <= '1';
@@ -2514,6 +2456,7 @@ end process fsm_fwd_out;
 
                 somi.aw.ready <= '1';
               end if;
+
             end if;
 
           else
@@ -2528,17 +2471,13 @@ end process fsm_fwd_out;
             flush_valid <= '1';
 
             if valid_axi_req = '1' then
-
               if flush_ready = '0' then
                 reg.state := flush_req;
               else
                 reg.state := mem_req;
               end if;
-
             else
-
               reg.state := idle;
-
             end if;
 
           elsif valid_axi_req = '1' then
@@ -2852,17 +2791,47 @@ end process fsm_fwd_out;
 
   end process fsm_axi;
 
-  -- forward invalidate from the L2 cache to L1
-  inval_ready            <= inval_valid when inv_fifo_full = '0' else '0';
-  inv_fifo_wrreq         <= inval_valid when inv_fifo_full = '0' else '0';
-  inv_fifo_data_in_addr  <= inval_data_addr;
-  inv_fifo_data_in_hprot <= inval_data_hprot;
-  inv_fifo_rdreq         <= ace_resp.ac.ready when inv_fifo_empty = '0' else '0';
+  -- In the native FPGA coherence protocol L2 invalidate acceptance is a
+  -- retirement witness. A unified L2 line can have both private I/D copies.
+  retire_l1_invalidations: if CFG_CACHE_DMA_FENCE /= 0 generate
+    signal snoop_instruction : std_logic;
+  begin
+    process(clk, rst)
+    begin
+      if rst = '0' then
+        snoop_instruction <= '0';
+      elsif rising_edge(clk) then
+        if inval_valid = '0' then
+          snoop_instruction <= '0';
+        elsif ace_resp.ac.ready = '1' then
+          snoop_instruction <= not snoop_instruction;
+        end if;
+      end if;
+    end process;
+    ace_req.ac.addr <= inval_data_addr;
+    ace_req.ac.prot <= snoop_instruction & "01";
+    ace_req.ac.snoop <= XSNOOP_MAKEINVALID;
+    ace_req.ac.valid <= inval_valid;
+    inval_ready <= inval_valid and ace_resp.ac.ready and snoop_instruction;
+    inv_fifo_wrreq <= '0';
+    inv_fifo_rdreq <= '0';
+    inv_fifo_data_in_addr <= (others => '0');
+    inv_fifo_data_in_hprot <= (others => '0');
+  end generate;
 
-  ace_req.ac.addr  <= inv_fifo_data_out_addr;
-  ace_req.ac.prot  <= (not inv_fifo_data_out_hprot(0)) & "01";
-  ace_req.ac.snoop <= XSNOOP_MAKEINVALID;
-  ace_req.ac.valid <= not inv_fifo_empty;
+  queued_l1_invalidations: if CFG_CACHE_DMA_FENCE = 0 generate
+    inval_ready            <= inval_valid when inv_fifo_full = '0' else '0';
+    inv_fifo_wrreq         <= inval_valid when inv_fifo_full = '0' else '0';
+    inv_fifo_data_in_addr  <= inval_data_addr;
+    inv_fifo_data_in_hprot <= inval_data_hprot;
+    inv_fifo_rdreq         <= ace_resp.ac.ready when inv_fifo_empty = '0' else '0';
+
+    ace_req.ac.addr  <= inv_fifo_data_out_addr;
+    ace_req.ac.prot  <= (not inv_fifo_data_out_hprot(0)) & "01";
+    ace_req.ac.snoop <= XSNOOP_MAKEINVALID;
+    ace_req.ac.valid <= not inv_fifo_empty;
+
+  end generate;
 
   -- Disable AHB outputs
   ahbmo.hbusreq    <= '0';

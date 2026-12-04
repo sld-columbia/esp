@@ -135,6 +135,8 @@ architecture rtl of llc_wrapper is
   signal llc_req_in_data_word_mask   : word_mask_t;
   signal llc_req_in_data_req_id      : cache_id_t;
 
+  constant routable_dma_ids : std_logic_vector(dma_x'range) :=
+    dma_route_mask(tile_dma_id, dma_x, dma_y, noc_xlen, noc_ylen);
   signal llc_dma_req_in_ready            : std_ulogic;
   signal llc_dma_req_in_valid            : std_ulogic;
   signal llc_dma_req_in_data_coh_msg     : mix_msg_t;
@@ -144,7 +146,6 @@ architecture rtl of llc_wrapper is
   signal llc_dma_req_in_data_valid_words : dma_word_offset_t;
   signal llc_dma_req_in_data_line        : line_t;
   signal llc_dma_req_in_data_req_id      : llc_coh_dev_id_t;
-  signal llc_dma_req_in_data_word_mask   : word_mask_t;
 
   signal llc_rsp_in_ready        : std_ulogic;
   signal llc_rsp_in_valid        : std_ulogic;
@@ -474,7 +475,7 @@ architecture rtl of llc_wrapper is
   -------------------------------------------------------------------------------
   -- FSM: Response from NoC
   -------------------------------------------------------------------------------
-  type rsp_in_fsm is (rcv_header, rcv_addr, snd_invack, rcv_data);
+  type rsp_in_fsm is (rcv_header, rcv_addr, snd_invack, rcv_data, drop_response);
 
   type rsp_in_reg_type is record
     state    : rsp_in_fsm;
@@ -1259,12 +1260,13 @@ begin  -- architecture rtl
 -- FSM: Requests from NoC (from DMA controllers only)
 -----------------------------------------------------------------------------
   fsm_dma_req_in : process (dma_req_in_reg, llc_dma_req_in_ready,
-                            dma_rcv_data_out, dma_rcv_empty) is
+                            dma_rcv_data_out, dma_rcv_empty, local_x, local_y) is
 
     variable reg          : dma_req_in_reg_type;
     variable msg_type     : noc_msg_type;
     variable reserved     : reserved_field_type;
     variable dma_preamble : noc_preamble_type;
+    variable known_dma_origin : boolean;
     variable word32_tmp   : std_logic_vector(31 downto 0);
 
   begin  -- process fsm_dma_req_in
@@ -1288,6 +1290,7 @@ begin  -- architecture rtl
 
     -- incoming NoC messages parsing
     dma_preamble := get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out);
+    known_dma_origin := false;
 
     -- fsm states
     case reg.state is
@@ -1311,7 +1314,8 @@ begin  -- architecture rtl
             reg.tile_id := to_integer(unsigned(reg.origin_x)) +
                            to_integer(unsigned(reg.origin_y)) * noc_xlen;
 
-            if tile_dma_id(reg.tile_id) >= 0 then
+            if tile_dma_id(reg.tile_id) >= 0 and tile_dma_id(reg.tile_id) < 2**NLLC_MAX_LOG2 then
+              known_dma_origin := true;
               reg.req_id := std_logic_vector(to_unsigned(tile_dma_id(reg.tile_id), NLLC_MAX_LOG2));
             end if;
 
@@ -1323,7 +1327,20 @@ begin  -- architecture rtl
 
           end if;
 
-          reg.state := rcv_addr_dma;
+          if dma_preamble = PREAMBLE_1FLIT and reg.coh_msg = DMA_FENCE_REQ then
+            -- A terminal marker is local, addressed, and carries no request flags.
+            if CFG_CACHE_DMA_FENCE /= 0 and known_dma_origin and
+                get_destination_x(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out) = local_x and
+                get_destination_y(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out) = local_y and
+                get_reserved_field(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out) = x"00" then
+              llc_dma_req_in_valid <= '1';
+              llc_dma_req_in_data_coh_msg <= LLC_DMA_FENCE_REQ;
+              llc_dma_req_in_data_req_id <= reg.req_id;
+              dma_rcv_rdreq <= llc_dma_req_in_ready;
+            end if;
+          else
+            reg.state := rcv_addr_dma;
+          end if;
 
         end if;
 
@@ -1478,6 +1495,7 @@ begin  -- architecture rtl
   fsm_rsp_in : process (rsp_in_reg, llc_rsp_in_ready,
                         coherence_rsp_rcv_empty, coherence_rsp_rcv_data_out) is
 
+    variable known_cache_origin : boolean;
     variable reg : rsp_in_reg_type;
     variable msg : noc_msg_type;
     variable preamble : noc_preamble_type;
@@ -1487,6 +1505,7 @@ begin  -- architecture rtl
     -- initialize variables
     reg         := rsp_in_reg;
     reg.asserts := (others => '0');
+    known_cache_origin := false;
 
     -- initialize signals toward cache (send to cache)
     llc_rsp_in_valid        <= '0';
@@ -1508,7 +1527,11 @@ begin  -- architecture rtl
       -- RECEIVE HEADER
       when rcv_header =>
 
-        if coherence_rsp_rcv_empty = '0' and preamble(1) = '1' then
+        if coherence_rsp_rcv_empty = '0' and CFG_CACHE_DMA_FENCE /= 0 and
+           CFG_CACHE_RTL /= 0 and USE_SPANDEX = 0 and preamble(1) = '0' then
+          -- An orphan body or tail has no outstanding frame to discard.
+          coherence_rsp_rcv_rdreq <= '1';
+        elsif coherence_rsp_rcv_empty = '0' and preamble(1) = '1' then
 
           coherence_rsp_rcv_rdreq <= '1';
 
@@ -1528,12 +1551,32 @@ begin  -- architecture rtl
           then
             reg.tile_id := to_integer(unsigned(reg.origin_x)) + to_integer(unsigned(reg.origin_y)) * noc_xlen;
             if tile_cache_id(reg.tile_id) >= 0 then
+              known_cache_origin := true;
               reg.req_id := std_logic_vector(to_unsigned(tile_cache_id(reg.tile_id), NL2_MAX_LOG2));
             end if;
           end if;
 
-          reg.state := rcv_addr;
+          if CFG_CACHE_DMA_FENCE /= 0 and
+             (not known_cache_origin or
+              (USE_SPANDEX = 0 and reg.coh_msg /= RSP_INV_ACK and reg.coh_msg /= RSP_DATA) or
+              (USE_SPANDEX /= 0 and reg.coh_msg /= RSP_INV_ACK_SPDX and reg.coh_msg /= RSP_RVK_O) or
+              preamble /= PREAMBLE_HEADER) then
+            -- A bad tile must never inherit the previous header's peer ID.
+            if preamble /= PREAMBLE_1FLIT then
+              reg.state := drop_response;
+            end if;
+          else
+            reg.state := rcv_addr;
+          end if;
 
+        end if;
+
+      when drop_response =>
+        if coherence_rsp_rcv_empty = '0' then
+          coherence_rsp_rcv_rdreq <= '1';
+          if preamble(0) = '1' then
+            reg.state := rcv_header;
+          end if;
         end if;
 
       -- RECEIVE ADDRESS
@@ -2008,7 +2051,18 @@ begin  -- architecture rtl
             mix_msg := '0' & reg.coh_msg;
           end if;
 
-          if dma_snd_full = '0' then
+          if CFG_CACHE_DMA_FENCE /= 0 and
+             ((USE_SPANDEX = 0 and reg.coh_msg(1 downto 0) = LLC_DMA_FENCE_ACK) or
+              (USE_SPANDEX /= 0 and reg.coh_msg = LLC_DMA_FENCE_ACK_SPDX)) then
+            -- Consume invalid core IDs without emitting to an unassigned default XY.
+            if routable_dma_ids(dest_init) = '1' then
+              llc_dma_rsp_out_ready <= not dma_snd_full;
+              dma_snd_wrreq <= not dma_snd_full;
+              dma_snd_data_in <= create_header(DMA_NOC_FLIT_SIZE, local_y, local_x, dest_y,
+                                               dest_x, DMA_FENCE_ACK, (others => '0'));
+              dma_snd_data_in(DMA_NOC_FLIT_SIZE-1 downto DMA_NOC_FLIT_SIZE-PREAMBLE_WIDTH) <= PREAMBLE_1FLIT;
+            end if;
+          elsif dma_snd_full = '0' then
 
             dma_snd_wrreq <= '1';
             dma_snd_data_in <= create_header(DMA_NOC_FLIT_SIZE, local_y, local_x, dest_y,
@@ -2053,7 +2107,7 @@ begin  -- architecture rtl
         last_lv := reg.woffset + reg.invack_cnt(DMA_WORD_OFFSET_BITS downto 1);
         last    := to_integer(unsigned(last_lv)) / dma_words;
 
-        if reg.invack_cnt(0) = '1' and reg.word_cnt = last and ((reg.dma32 = '0') or (reg.dma32_cnt = dma_words - 1)) then
+        if reg.invack_cnt(0) = '1' and reg.word_cnt = last and ((reg.dma32 = '0') or (reg.dma32_cnt = to_integer(unsigned(last_lv)) mod dma_words)) then
           preamble := PREAMBLE_TAIL;
         else
           preamble := PREAMBLE_BODY;
@@ -2070,7 +2124,10 @@ begin  -- architecture rtl
           if reg.word_cnt = last then
             dma_snd_wrreq <= not reg.stall;       -- send last word from this cache line
 
-            if reg.dma32 /= '0' then
+            -- A 32-bit requester may finish in any subword of a NoC flit.
+            if preamble = PREAMBLE_TAIL then
+              reg.dma32_cnt := 0;
+            elsif reg.dma32 /= '0' then
               reg.dma32_cnt := (reg.dma32_cnt + 1) mod dma_words;
             end if;
 
@@ -2287,7 +2344,8 @@ begin  -- architecture rtl
       llc_dma_req_in_data_req_id  => llc_dma_req_in_data_req_id,
       llc_dma_req_in_data_word_offset => llc_dma_req_in_data_word_offset,
       llc_dma_req_in_data_valid_words => llc_dma_req_in_data_valid_words,
-      llc_dma_req_in_data_word_mask => llc_dma_req_in_data_word_mask,
+      -- DMA uses the offset/count fields for subword writes.
+      llc_dma_req_in_data_word_mask => (others => '0'),
 
       llc_rsp_in_ready        => llc_rsp_in_ready,
       llc_rsp_in_valid        => llc_rsp_in_valid,

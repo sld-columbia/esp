@@ -158,11 +158,10 @@ int main(int argc, char *argv[])
             // Pass common configuration parameters
             iowrite32(dev, COHERENCE_REG, coherence);
 
-#ifndef __sparc
-            iowrite32(dev, PT_ADDRESS_REG, (unsigned long long)ptable);
-#else
-            iowrite32(dev, PT_ADDRESS_REG, (unsigned)ptable);
-#endif
+            if (esp_set_ptable(dev, ptable, NCHUNK(mem_size), CHUNK_SHIFT)) {
+                printf("  -> memory is not addressable by the accelerator. Abort.\n");
+                return 1;
+            }
             iowrite32(dev, PT_NCHUNK_REG, NCHUNK(mem_size));
             iowrite32(dev, PT_SHIFT_REG, CHUNK_SHIFT);
 

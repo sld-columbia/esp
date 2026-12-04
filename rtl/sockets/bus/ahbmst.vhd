@@ -26,6 +26,7 @@
 
 library ieee;
 use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
 use work.config_types.all;
 use work.config.all;
 use work.amba.all;
@@ -144,7 +145,7 @@ begin
 
     rin <= v;
 
-    ahbo.haddr   <= haddr;
+    ahbo.haddr   <= std_logic_vector(resize(unsigned(haddr), ahbo.haddr'length));
     ahbo.htrans  <= htrans;
     ahbo.hbusreq <= hbusreq;
     ahbo.hwdata  <= hwdata;

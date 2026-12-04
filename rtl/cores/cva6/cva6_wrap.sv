@@ -33,7 +33,10 @@ module cva6_wrap #(
     // Slave 5
     parameter logic [63:0] DRAMBase         = 64'h0000_0000_8000_0000,
     parameter logic [63:0] DRAMLength       = 64'h0000_0000_2000_0000,
-    parameter logic [63:0] DRAMCachedLength = 64'h0000_0000_2000_0000
+    parameter logic [63:0] DRAMCachedLength = 64'h0000_0000_2000_0000,
+    parameter logic [63:0] DRAMHighBase     = '0,
+    parameter logic [63:0] DRAMHighLength   = '0,
+    parameter logic [63:0] DRAMHighCachedLength = '0
 ) (
     input logic    clk,
     input logic    rstn,
@@ -317,6 +320,11 @@ module cva6_wrap #(
     output logic                flush_done
 );
 
+    // The PA48 crossbar sees the full core address so an unsupported upper bit
+    // selects the AXI decode-error slave before an external port narrows to PA48.
+    localparam bit HasHighDRAM = DRAMHighLength != 0;
+    localparam int DecodeAddrWidth = AXI_ADDR_WIDTH > 32 ? 64 : AXI_ADDR_WIDTH;
+
     // Base addresses for CVA6
     function automatic config_pkg::cva6_user_cfg_t override_cfg(
     config_pkg::cva6_user_cfg_t base
@@ -325,12 +333,12 @@ module cva6_wrap #(
         override_cfg.NrNonIdempotentRules = unsigned'(1);
         override_cfg.NonIdempotentAddrBase = 1024'({64'b0});
         override_cfg.NonIdempotentLength   = 1024'({DRAMBase});
-        override_cfg.NrExecuteRegionRules  = unsigned'(2);
-        override_cfg.ExecuteRegionAddrBase = 1024'({DRAMBase, ROMBase});
-        override_cfg.ExecuteRegionLength   = 1024'({DRAMCachedLength, ROMLength});
-        override_cfg.NrCachedRegionRules   = unsigned'(1);
-        override_cfg.CachedRegionAddrBase  = 1024'({DRAMBase});
-        override_cfg.CachedRegionLength    = 1024'({DRAMCachedLength});
+        override_cfg.NrExecuteRegionRules  = unsigned'(2 + (DRAMHighCachedLength != 0));
+        override_cfg.ExecuteRegionAddrBase = 1024'({DRAMHighBase, DRAMBase, ROMBase});
+        override_cfg.ExecuteRegionLength   = 1024'({DRAMHighCachedLength, DRAMCachedLength, ROMLength});
+        override_cfg.NrCachedRegionRules   = unsigned'(1 + (DRAMHighCachedLength != 0));
+        override_cfg.CachedRegionAddrBase  = 1024'({DRAMHighBase, DRAMBase});
+        override_cfg.CachedRegionLength    = 1024'({DRAMHighCachedLength, DRAMCachedLength});
         override_cfg.DmBaseAddress         = 64'd0;
     endfunction
 
@@ -359,14 +367,14 @@ module cva6_wrap #(
     } axi_slaves_t;
 
     AXI_BUS #(
-        .AXI_ADDR_WIDTH(AXI_ADDR_WIDTH),
+        .AXI_ADDR_WIDTH(DecodeAddrWidth),
         .AXI_DATA_WIDTH(AXI_DATA_WIDTH),
         .AXI_ID_WIDTH  (AXI_ID_WIDTH),
         .AXI_USER_WIDTH(AXI_USER_WIDTH)
     ) slave[NMST-1:0] ();
 
     AXI_BUS #(
-        .AXI_ADDR_WIDTH(AXI_ADDR_WIDTH),
+        .AXI_ADDR_WIDTH(DecodeAddrWidth),
         .AXI_DATA_WIDTH(AXI_DATA_WIDTH),
         .AXI_ID_WIDTH  (AXI_ID_WIDTH_SLV),
         .AXI_USER_WIDTH(AXI_USER_WIDTH)
@@ -381,6 +389,7 @@ module cva6_wrap #(
     // ---------------
     // AXI Xbar
     // ---------------
+    localparam int NRules = NSLV + (HasHighDRAM && SLMDDRLength != 0);
     localparam axi_pkg::xbar_cfg_t AXI_XBAR_CFG = '{
         NoSlvPorts:        unsigned'(NMST),
         NoMstPorts:        unsigned'(NSLV),
@@ -391,21 +400,37 @@ module cva6_wrap #(
         AxiIdWidthSlvPorts: unsigned'(AXI_ID_WIDTH),
         AxiIdUsedSlvPorts:  unsigned'(AXI_ID_WIDTH),
         UniqueIds:         1'b0,
-        AxiAddrWidth:      unsigned'(AXI_ADDR_WIDTH),
+        AxiAddrWidth: unsigned'(DecodeAddrWidth),
         AxiDataWidth:      unsigned'(AXI_DATA_WIDTH),
-        NoAddrRules:       unsigned'(NSLV)
+        NoAddrRules: unsigned'(NRules)
     };
 
-    if (AXI_ADDR_WIDTH == 64) begin : gen_xbar_64
-        axi_pkg::xbar_rule_64_t [NSLV-1:0] addr_map;
-        assign addr_map = '{
-            '{ idx: DRAM,     start_addr: DRAMBase,     end_addr: DRAMBase + DRAMLength      },
-            '{ idx: SLMDDR,   start_addr: SLMDDRBase,   end_addr: SLMDDRBase + SLMDDRLength  },
-            '{ idx: SLM,      start_addr: SLMBase,      end_addr: SLMBase + SLMLength        },
-            '{ idx: CLINT,    start_addr: CLINTBase,    end_addr: CLINTBase + CLINTLength    },
-            '{ idx: APB,      start_addr: APBBase,      end_addr: APBBase + APBLength        },
-            '{ idx: ROM,      start_addr: ROMBase,      end_addr: ROMBase + ROMLength        }
-        };
+    if (DecodeAddrWidth == 64) begin : gen_xbar_64
+        axi_pkg::xbar_rule_64_t [NRules-1:0] addr_map;
+        // The CVA6 crossbar uses an exclusive end address.
+        assign addr_map[0] = '{idx: ROM, start_addr: ROMBase, end_addr: ROMBase + ROMLength};
+        assign addr_map[1] = '{idx: APB, start_addr: APBBase, end_addr: APBBase + APBLength};
+        assign addr_map[2] = '{
+                idx: CLINT,
+                start_addr: CLINTBase,
+                end_addr: CLINTBase + CLINTLength
+            };
+        assign addr_map[3] = '{idx: SLM, start_addr: SLMBase, end_addr: SLMBase + SLMLength};
+        assign addr_map[4] = '{idx: DRAM, start_addr: DRAMBase, end_addr: DRAMBase + DRAMLength};
+        if (HasHighDRAM) begin : gen_high_rule
+            assign addr_map[5] = '{
+                    idx: DRAM,
+                    start_addr: DRAMHighBase,
+                    end_addr: DRAMHighBase + DRAMHighLength
+                };
+        end
+        if (!HasHighDRAM || SLMDDRLength != 0) begin : gen_slmddr_rule
+            assign addr_map[NRules-1] = '{
+                    idx: SLMDDR,
+                    start_addr: SLMDDRBase,
+                    end_addr: SLMDDRBase + SLMDDRLength
+                };
+        end
         axi_xbar_intf #(
             .AXI_USER_WIDTH ( AXI_USER_WIDTH          ),
             .Cfg            ( AXI_XBAR_CFG            ),
@@ -472,7 +497,7 @@ module cva6_wrap #(
         .rvfi_probes_instr_t(rvfi_probes_instr_t),
         .rvfi_probes_csr_t  (rvfi_probes_csr_t),
         .rvfi_probes_t      (rvfi_probes_t),
-        .AxiAddrWidth       (AXI_ADDR_WIDTH),
+        .AxiAddrWidth       (DecodeAddrWidth),
         .AxiDataWidth       (AXI_DATA_WIDTH),
         .AxiIdWidth         (AXI_ID_WIDTH),
         .axi_aw_chan_t      (ariane_axi::aw_chan_t),
@@ -561,7 +586,7 @@ module cva6_wrap #(
     // APB
     // ---------------
     axi2apb_64_32 #(
-        .AXI4_ADDRESS_WIDTH(AXI_ADDR_WIDTH),
+        .AXI4_ADDRESS_WIDTH(DecodeAddrWidth),
         .AXI4_RDATA_WIDTH  (AXI_DATA_WIDTH),
         .AXI4_WDATA_WIDTH  (AXI_DATA_WIDTH),
         .AXI4_ID_WIDTH     (AXI_ID_WIDTH_SLV),
@@ -633,14 +658,14 @@ module cva6_wrap #(
     // ---------------
     //    AW
     AXI_BUS #(
-        .AXI_ADDR_WIDTH(AXI_ADDR_WIDTH),
+        .AXI_ADDR_WIDTH(DecodeAddrWidth),
         .AXI_DATA_WIDTH(AXI_DATA_WIDTH),
         .AXI_ID_WIDTH  (AXI_ID_WIDTH_SLV),
         .AXI_USER_WIDTH(AXI_USER_WIDTH)
     ) clint ();
 
     axi_riscv_atomics_wrap #(
-        .AXI_ADDR_WIDTH ( AXI_ADDR_WIDTH   ),
+        .AXI_ADDR_WIDTH ( DecodeAddrWidth   ),
         .AXI_DATA_WIDTH ( AXI_DATA_WIDTH   ),
         .AXI_ID_WIDTH   ( AXI_ID_WIDTH_SLV ),
         .AXI_USER_WIDTH ( AXI_USER_WIDTH   ),
@@ -817,7 +842,7 @@ module cva6_wrap #(
     // Memory
     // ---------------
     AXI_BUS #(
-        .AXI_ADDR_WIDTH(AXI_ADDR_WIDTH),
+        .AXI_ADDR_WIDTH(DecodeAddrWidth),
         .AXI_DATA_WIDTH(AXI_DATA_WIDTH),
         .AXI_ID_WIDTH  (AXI_ID_WIDTH_SLV),
         .AXI_USER_WIDTH(AXI_USER_WIDTH)
@@ -826,7 +851,7 @@ module cva6_wrap #(
     generate
         if (USE_SPANDEX) begin : axi_riscv_lrsc_gen
             axi_riscv_lrsc_wrap #(
-                .AXI_ADDR_WIDTH(AXI_ADDR_WIDTH),
+                .AXI_ADDR_WIDTH(DecodeAddrWidth),
                 .AXI_DATA_WIDTH(AXI_DATA_WIDTH),
                 .AXI_ID_WIDTH  (AXI_ID_WIDTH_SLV),
                 .AXI_USER_WIDTH(AXI_USER_WIDTH)
@@ -839,7 +864,7 @@ module cva6_wrap #(
         end // block: axi_riscv_lrsc_gen
      else begin : axi_riscv_atomics_gen
             axi_riscv_atomics_wrap #(
-                .AXI_ADDR_WIDTH ( AXI_ADDR_WIDTH   ),
+                .AXI_ADDR_WIDTH ( DecodeAddrWidth   ),
                 .AXI_DATA_WIDTH ( AXI_DATA_WIDTH   ),
                 .AXI_ID_WIDTH   ( AXI_ID_WIDTH_SLV ),
                 .AXI_USER_WIDTH ( AXI_USER_WIDTH   ),

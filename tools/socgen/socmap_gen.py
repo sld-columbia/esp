@@ -7,6 +7,7 @@ from collections import defaultdict
 import math
 import sys
 from thirdparty import *
+from address_map import AddressConfigError, HIGH_DRAM_BASE, MIB, REGION_PACKAGE_BODY, dram_regions, dram_tile_size_mb, write_vhdl_regions
 
 # Maximum number of AHB and APB slaves can also be increased, but Leon3 utility
 # mklinuximg, GRLIB AMBA package and bare-metal probe constants must be updated.
@@ -256,11 +257,11 @@ class soc_config:
     llcs = []
     dvfs_ctrls = []
     tiles = []
-    contig_alloc_ddr = []
 
     def __init__(self, soc):
         # components
         self.tech = soc.TECH
+        self.contig_alloc_ddr = []
         self.linux_mac = soc.LINUX_MAC
         self.leon3_stack = soc.LEON3_STACK
         self.cpu_arch = soc.CPU_ARCH.get()
@@ -447,6 +448,10 @@ def print_libs(fp, std_only):
     fp.write("\n")
 
 
+def dma_completion_enabled(soc):
+    return int(soc.TECH_TYPE == "fpga" and soc.dma_fence.get())
+
+
 def print_global_constants(fp, soc):
     fp.write("  ------ Emulation parameters for ASIC designs\n")
     if soc.ESP_EMU_TECH != "none":
@@ -490,9 +495,8 @@ def print_global_constants(fp, soc):
         "  constant GLOB_OFFSET_BITS : integer := GLOB_WORD_OFFSET_BITS + GLOB_BYTE_OFFSET_BITS;\n")
     fp.write("  constant GLOB_ADDR_INCR : integer := " +
              str(int(soc.ARCH_BITS / 8)) + ";\n")
-    # TODO: Keep physical address to 32 bits for now to reduce tag size. This
-    # will increase to support more memory
-    fp.write("  constant GLOB_PHYS_ADDR_BITS : integer := " + str(32) + ";\n")
+    fp.write("  constant GLOB_PHYS_ADDR_BITS : integer := " + str(soc.phys_addr_bits.get()) + ";\n")
+    fp.write(f"  constant CFG_CACHE_DMA_FENCE : integer := {dma_completion_enabled(soc)};\n")
     fp.write("  constant GLOB_MAXIOSLV : integer := " + str(NAPBS) + ";\n\n")
 
     #
@@ -528,20 +532,11 @@ def print_global_constants(fp, soc):
         dram_base = 0x8000_0000
     fp.write("  constant DRAM_BASE : std_logic_vector(31 downto 0) := x\"" +
               format(dram_base, '08x') + "\";\n")
-    phys_addr_space = 1 << 32
-    dram_length = soc.dram_size_mb.get() * 0x100000
-    max_dram_length = phys_addr_space - dram_base
-    if dram_length > max_dram_length:
-        print("ERROR: CONFIG_DRAM_SIZE_MB = " + str(soc.dram_size_mb.get()) +
-              " MB exceeds the maximum addressable DRAM size of " +
-              str(max_dram_length // 0x100000) + " MB for CPU_ARCH = " +
-              soc.CPU_ARCH.get() + " (DRAM_BASE = 0x" + format(dram_base, '08x') +
-              ", 32-bit physical address space ceiling).")
-        sys.exit(1)
+    dram_length = soc.dram_size_mb.get() * MIB
     fp.write("  constant DRAM_LENGTH : std_logic_vector(31 downto 0) := x\"" +
               format(dram_length, '08x') + "\";\n")
     slmddr_base = dram_base + dram_length
-    slmddr_length = max(0, min(0x4000_0000, phys_addr_space - slmddr_base))
+    slmddr_length = max(0, min(0x4000_0000, (1 << 32) - slmddr_base))
     fp.write("  constant SLMDDR_BASE : std_logic_vector(31 downto 0) := x\"" +
               format(slmddr_base & 0xffffffff, '08x') + "\";\n")
     fp.write("  constant SLMDDR_LENGTH : std_logic_vector(31 downto 0) := x\"" +
@@ -566,8 +561,8 @@ def print_global_constantsSV(fp, soc):
     fp.write("  localparam integer GLOB_BYTE_OFFSET_BITS 		= " + str(int(math.log2(soc.ARCH_BITS/8))) +";\n")
     fp.write("  localparam integer GLOB_OFFSET_BITS 			= GLOB_WORD_OFFSET_BITS + GLOB_BYTE_OFFSET_BITS;\n")
     fp.write("  localparam integer GLOB_ADDR_INCR 			= " + str(int(soc.ARCH_BITS/8)) +";\n")
-    # TODO: Keep physical address to 32 bits for now to reduce tag size. This will increase to support more memory
-    fp.write("  localparam integer GLOB_PHYS_ADDR_BITS 		= " + str(32) +";\n")
+    fp.write("  localparam integer GLOB_PHYS_ADDR_BITS 		= " + str(soc.phys_addr_bits.get()) +";\n")
+    fp.write(f"  localparam integer CFG_CACHE_DMA_FENCE = {dma_completion_enabled(soc)};\n")
     fp.write("  localparam integer GLOB_MAXIOSLV 				= " + str(NAPBS) + ";\n\n")
 
     if soc.CPU_ARCH.get() == "leon3":
@@ -1110,14 +1105,7 @@ def print_mapping(fp, soc, esp_config):
     fp.write("  ----  Memory controllers\n")
     offset = DDR_HADDR[esp_config.cpu_arch]
     ddr_size = soc.dram_size_mb.get()
-    if esp_config.nmem > 0:
-        # workaround for using 7 mem tiles with profpga-xcvu19p
-        if esp_config.nmem > 4:
-            size = int(ddr_size / 8)
-        else:
-            size = int(ddr_size / esp_config.nmem)
-    else:
-        size = ddr_size
+    size = dram_tile_size_mb(ddr_size, esp_config.nmem)
     mask = 0xfff & ~(size - 1)
     full_mask = 0xfff & ~(ddr_size - 1)
 
@@ -2369,6 +2357,8 @@ def print_soc_defines(fp, esp_config, soc):
     fp.write("#ifndef __SOC_DEFS_H__\n")
     fp.write("#define __SOC_DEFS_H__\n")
     fp.write("\n")
+    if soc.phys_addr_bits.get() == 48:
+        fp.write("#define ESP_PHYS_ADDR_BITS 48\n#define ESP_HIGH_DRAM_BASE 0x%012xULL\n" % HIGH_DRAM_BASE)
     fp.write("#define SOC_ROWS " + str(soc.noc.rows) + "\n")
     fp.write("#define SOC_COLS " + str(soc.noc.cols) + "\n")
     fp.write("#define SOC_NCPU " + str(esp_config.ncpu) + "\n")
@@ -2523,7 +2513,8 @@ def print_devtree(fp, soc, esp_config):
         fp.write("    reg = <0x0 0x" +
                  format(DDR_HADDR[esp_config.cpu_arch], '03x') +
                  "00000 0x0 0x" +
-                 format(soc.dram_size_mb.get() * 0x100000, '08x') +
+                 format(sum(r.size for r in esp_config.dram_regions if r.system_base < 1 << 32)
+                        if soc.phys_addr_bits.get() == 48 else soc.dram_size_mb.get() * MIB, '08x') +
                  ">;\n")
     else:
         # Use SLM as main memory
@@ -2542,6 +2533,15 @@ def print_devtree(fp, soc, esp_config):
         fp.write("    #size-cells = <2>;\n")
         fp.write("    ranges;\n")
         fp.write("\n")
+        if soc.phys_addr_bits.get() == 48:
+            # Sv39 Linux keeps its linear mapping in the low GiB. The high bank
+            # is reserved accelerator memory and can be explicitly PFN-mapped.
+            for r in esp_config.dram_regions:
+                if r.system_base >= (1 << 32):
+                    fp.write(f"    buffer@{r.system_base:x} {{\n")
+                    fp.write("      no-map;\n")
+                    fp.write(f"      reg = <0x{r.system_base >> 32:x} 0x{r.system_base & 0xffffffff:x} 0x0 0x{r.size:x}>;\n")
+                    fp.write("    };\n")
         fp.write("    greth_reserved: buffer@a0000000 {\n")
         fp.write("      compatible = \"shared-dma-pool\";\n")
         fp.write("      no-map;\n")
@@ -2564,7 +2564,7 @@ def print_devtree(fp, soc, esp_config):
                 THIRDPARTY_MEM_RESERVED_SIZE,
                 "08x")
 
-        if esp_config.nacc > esp_config.nthirdparty:
+        if esp_config.nacc > esp_config.nthirdparty or (soc.phys_addr_bits.get() == 48 and not esp_config.nthirdparty):
             fp.write("\n")
             fp.write(
                 "    accelerator_reserved: buffer@" +
@@ -2790,6 +2790,9 @@ def print_devtree(fp, soc, esp_config):
                 fp.write("      esp,coherence = <0>;\n")
         fp.write("      reg-shift = <2>; // regs are spaced on 32 bit boundary\n")
         fp.write("      reg-io-width = <4>; // only 32-bit access are supported\n")
+        if acc.vendor == "sld" and soc.phys_addr_bits.get() == 48:
+            fp.write("      sld,dma-address-bits = <48>;\n")
+            fp.write("      sld,sg-entry-bytes = <8>;\n")
         if acc.vendor != "sld" and esp_config.nmem != 0:
             fp.write("      memory-region = <&thirdparty_reserved>;\n")
         fp.write("    };\n")
@@ -2801,11 +2804,10 @@ def print_cache_config(fp, soc, esp_config):
     fp.write("`ifndef __CACHES_CFG_SVH__\n")
     fp.write("`define __CACHES_CFG_SVH__\n")
     fp.write("\n")
-    addr_bits = 32
+    addr_bits = soc.phys_addr_bits.get()
     byte_bits = 2
     word_bits = int(math.log2(soc.cache_line_size.get() / soc.ARCH_BITS))
     if soc.CPU_ARCH.get() in ("ariane", "cva6"):
-        addr_bits = 32
         byte_bits = 3
         word_bits = int(math.log2(soc.cache_line_size.get() / soc.ARCH_BITS))
         fp.write("`define LLSC\n")
@@ -2815,6 +2817,7 @@ def print_cache_config(fp, soc, esp_config):
         fp.write("`define LITTLE_ENDIAN\n")
 
     fp.write("`define ADDR_BITS    " + str(addr_bits) + "\n")
+    fp.write(f"`define CACHE_DMA_FENCE {dma_completion_enabled(soc)}\n")
     fp.write("`define BYTE_BITS    " + str(byte_bits) + "\n")
     fp.write("`define WORD_BITS    " + str(word_bits) + "\n")
     fp.write("`define L2_WAYS      " + str(soc.l2_ways.get()) + "\n")
@@ -3614,42 +3617,60 @@ def print_load_script(fp, soc, esp_config):
     fp.write("cd /opt/drivers-esp\n")
     fp.write("insmod contig_alloc.ko ")
     nmem = esp_config.nmem
-    ddr_size = soc.dram_size_mb.get() * int(0x100000)
-    if nmem > 0:
-        size = int(ddr_size / nmem)
-    sizes = []
-    starts = []
-    start = int(str(DDR_HADDR[soc.CPU_ARCH.get()])) * int(0x100000)
-    nddr = 0
-    line_size = int(0x10)
-
-    end = start + ddr_size
-    if soc.CPU_ARCH.get() in ("ariane", "cva6", "ibex"):
-        sp = int(0xa0200000) - line_size
-        if esp_config.nthirdparty > 0:
-            end = int(0xb0000000)
+    if soc.phys_addr_bits.get() == 48:
+        starts = []
+        sizes = []
+        low_end = THIRDPARTY_MEM_RESERVED_ADDR if esp_config.nthirdparty else 0xc0000000
+        for r in esp_config.dram_regions:
+            if r.system_base < (1 << 32):
+                if esp_config.nthirdparty and esp_config.nacc == esp_config.nthirdparty:
+                    continue  # Entire low accelerator reservation belongs to third-party devices.
+                first = max(r.system_base, ACC_MEM_RESERVED_START_ADDR)
+                end = min(r.last_byte + 1, low_end)
+            else:
+                first, end = r.system_base, r.last_byte + 1
+            if first < end:
+                starts.append(hex(first))
+                sizes.append(hex(end - first))
+                esp_config.contig_alloc_ddr.append(r.memory_id)
+        nddr = len(starts)
     else:
-        sp = int(str(soc.LEON3_STACK), 16)
+        ddr_size = soc.dram_size_mb.get() * int(0x100000)
+        if nmem > 0:
+            size = int(ddr_size / nmem)
+        sizes = []
+        starts = []
+        start = int(str(DDR_HADDR[soc.CPU_ARCH.get()])) * int(0x100000)
+        nddr = 0
+        line_size = int(0x10)
 
-    addr = start
-    for m in range(nmem):
-        if addr >= (sp + line_size) and addr < end:
-            starts.append(hex(addr))
-            if addr + size <= end:
-                sizes.append(hex(size))
-            else:
-                size.append(hex(end - addr))
-            esp_config.contig_alloc_ddr.append(m)
-            nddr += 1
-        elif (addr + size) > (sp + line_size) and addr < end:
-            starts.append(hex(sp + line_size))
-            if addr + size <= end:
-                sizes.append(hex((addr + size) - (sp + line_size)))
-            else:
-                sizes.append(hex(end - (sp + line_size)))
-            esp_config.contig_alloc_ddr.append(m)
-            nddr += 1
-        addr += size
+        end = start + ddr_size
+        if soc.CPU_ARCH.get() in ("ariane", "cva6", "ibex"):
+            sp = int(0xa0200000) - line_size
+            if esp_config.nthirdparty > 0:
+                end = int(0xb0000000)
+        else:
+            sp = int(str(soc.LEON3_STACK), 16)
+
+        addr = start
+        for m in range(nmem):
+            if addr >= (sp + line_size) and addr < end:
+                starts.append(hex(addr))
+                if addr + size <= end:
+                    sizes.append(hex(size))
+                else:
+                    size.append(hex(end - addr))
+                esp_config.contig_alloc_ddr.append(m)
+                nddr += 1
+            elif (addr + size) > (sp + line_size) and addr < end:
+                starts.append(hex(sp + line_size))
+                if addr + size <= end:
+                    sizes.append(hex((addr + size) - (sp + line_size)))
+                else:
+                    sizes.append(hex(end - (sp + line_size)))
+                esp_config.contig_alloc_ddr.append(m)
+                nddr += 1
+            addr += size
 
     fp.write("nddr=" + str(nddr) + " ")
     fp.write("start=")
@@ -3686,8 +3707,33 @@ def print_verilog_constants(fp, soc, esp_config):
         fp.write("`define MAX_X 16\n")
 
 
-def create_socmap(esp_config, soc):
+def validate_dram_map(esp_config, soc):
 
+    width = soc.phys_addr_bits.get()
+    if esp_config.nmem > soc.nmem_max and soc.TECH_TYPE == "fpga":
+        raise AddressConfigError(f"{soc.FPGA_BOARD} supports at most {soc.nmem_max} memory tiles")
+    if width == 48:
+        if not soc.dma_fence.get():
+            raise AddressConfigError("PA48 requires the FPGA DMA completion fence")
+        if soc.FPGA_BOARD != "xilinx-vcu118-xcvu9p" or soc.TECH_TYPE == "asic":
+            raise AddressConfigError("PA48 is supported by the VCU118 FPGA profile")
+        if esp_config.cpu_arch not in ("ariane", "cva6") or soc.transfers.get() != "Scatter/Gather":
+            raise AddressConfigError("PA48 requires an RV64 processor and scatter/gather DMA")
+        if min(soc.noc.coh_noc_width.get(), soc.noc.dma_noc_width.get()) < 64:
+            raise AddressConfigError("PA48 requires at least 64-bit coherence and DMA NoC payloads")
+        if soc.cache_en.get() and not soc.cache_rtl.get():
+            raise AddressConfigError("PA48 requires width-matched RTL caches")
+    base = DDR_HADDR[esp_config.cpu_arch] << 20
+    max_size_mb = ((1 << 32) - base) // MIB
+    if soc.dram_size_mb.get() > max_size_mb:
+        raise AddressConfigError(f"CONFIG_DRAM_SIZE_MB exceeds the DDR controller span of {max_size_mb} MB "
+                         f"for CPU_ARCH = {esp_config.cpu_arch}")
+    return dram_regions(esp_config.cpu_arch, width, soc.dram_size_mb.get(), esp_config.nmem)
+
+
+def create_socmap(esp_config, soc):
+    width = soc.phys_addr_bits.get()
+    esp_config.dram_regions = validate_dram_map(esp_config, soc)
     # Globals
     fp = open('esp_global.vhd', 'w')
 
@@ -3698,7 +3744,9 @@ def create_socmap(esp_config, soc):
     print_global_constants(fp, soc)
     print_constants(fp, soc, esp_config)
 
+    write_vhdl_regions(fp, width, esp_config.dram_regions)
     fp.write("end esp_global;\n")
+    fp.write(REGION_PACKAGE_BODY)
     fp.close()
 
     print("Created global constants definition into 'esp_global.vhd'")

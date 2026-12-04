@@ -83,7 +83,8 @@ entity leon3s is
     npasi      :     integer range 0 to 1     := 0;
     pwrpsr     :     integer range 0 to 1     := 0;
     rex        :     integer range 0 to 1     := 0;
-    altwin     :     integer range 0 to 1     := 0
+    altwin     :     integer range 0 to 1     := 0;
+    l1_retirement : integer range 0 to 1 := 0
     );
   port (
     clk        : in  std_ulogic;
@@ -97,7 +98,9 @@ entity leon3s is
     irqi       : in  l3_irq_in_type;
     irqo       : out l3_irq_out_type;
     dbgi       : in  l3_debug_in_type;
-    dbgo       : out l3_debug_out_type
+    dbgo       : out l3_debug_out_type;
+    snoop_req : in ace_req_type := ace_req_none;
+    snoop_rsp : out ace_resp_type
     );
 end;
 
@@ -170,7 +173,8 @@ begin
       npasi      => npasi,
       pwrpsr     => pwrpsr,
       rex        => rex,
-      altwin     => altwin)
+      altwin     => altwin,
+      l1_retirement => l1_retirement)
     port map (
       clk        => gnd,
       gclk2      => clk,
@@ -189,7 +193,9 @@ begin
       fpui       => open,
       fpuo       => fpuo,
       dflush     => dflush,
-      clken      => vcc
+      clken      => vcc,
+      snoop_req => snoop_req,
+      snoop_rsp => snoop_rsp
       );
 
 end;

@@ -2414,7 +2414,7 @@ begin
   hbusreq         <= ahbmo.hbusreq;
   hlock           <= ahbmo.hlock;
   htrans          <= ahbmo.htrans;
-  haddr           <= ahbmo.haddr;
+  haddr           <= ahbmo.haddr(haddr'range);
   hwrite          <= ahbmo.hwrite;
   hsize           <= ahbmo.hsize;
   hburst          <= ahbmo.hburst;
@@ -2429,7 +2429,7 @@ begin
   ehbusreq        <= ahbmo2.hbusreq;
   ehlock          <= ahbmo2.hlock;
   ehtrans         <= ahbmo2.htrans;
-  ehaddr          <= ahbmo2.haddr;
+  ehaddr          <= ahbmo2.haddr(ehaddr'range);
   ehwrite         <= ahbmo2.hwrite;
   ehsize          <= ahbmo2.hsize;
   ehburst         <= ahbmo2.hburst;

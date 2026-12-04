@@ -258,6 +258,14 @@ class SocConfigFrame:
             self.dram_size_choices,
             command=main_frame.update_noc_config)
 
+        if self.soc.FPGA_BOARD == "xilinx-vcu118-xcvu9p":
+            StyledComponents.KeyLabel(self.soc_config_frame, "Physical address bits", 9, 0)
+            width_frame = ctk.CTkFrame(self.soc_config_frame)
+            width_frame.grid(row=9, column=1, pady=(5, 20), padx=15)
+            self.phys_addr_bits_menu = StyledComponents.OptionMenu(
+                width_frame, self.soc.phys_addr_bits, ["32", "48"],
+                command=main_frame.update_noc_config)
+
 
 class PeripheralsConfigFrame:
     def __init__(self, soc, left_panel, main_frame):
@@ -832,20 +840,24 @@ class EspCreator:
 
     def generate_files(self):
         self.noc_config_frame.changed()
-        self.generate_socmap()
+        try:
+            self.generate_socmap()
+        except AddressConfigError as error:
+            messagebox.showerror("ESP configuration", str(error))
+            return
         self.generate_mmi64_regs()
         if os.path.isfile(".esp_config.bak"):
             shutil.move(".esp_config.bak", ".esp_config")
 
     def generate_socmap(self):
+        esp_config = soc_config(self.soc)
+        create_socmap(esp_config, self.soc)
         self.soc.write_config(
             self.debug_link_config_frame.ip_addr_value.get(),
             self.debug_link_config_frame.mac_addr_value.get())
-        esp_config = soc_config(soc)
-        create_socmap(esp_config, soc)
 
     def generate_mmi64_regs(self):
-        create_mmi64_regs(soc)
+        create_mmi64_regs(self.soc)
 
 
 ARCH_BITS = int(sys.argv[1])

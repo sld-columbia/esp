@@ -75,7 +75,8 @@ architecture rtl of ahbslv2noc is
 
   type ahbs_fsm is (idle, request_header, request_address,
                     request_data, reply_header, reply_data,
-                    request_length);
+                    request_length, reply_error_wait, reply_error,
+                    reply_error_busy);
   signal ahbs_state, ahbs_next : ahbs_fsm;
 
   signal header : std_logic_vector(this_noc_flit_size-1 downto 0);
@@ -85,8 +86,13 @@ architecture rtl of ahbslv2noc is
   signal header_reg : std_logic_vector(this_noc_flit_size-1 downto 0);
   signal header_narrow_reg : misc_noc_flit_type;
   signal payload_address_reg : misc_noc_flit_type;
+  -- Full system address for the memory plane, resized to that plane's payload
+  -- (the misc flit above only carries 32 address bits).
+  signal payload_address_wide, payload_address_wide_reg : std_logic_vector(this_noc_flit_size-1 downto 0);
   signal payload_length_reg : misc_noc_flit_type;
   signal dst_is_mem_reg : std_ulogic;
+  -- Memory request not backed by any memory tile: answered with HRESP_ERROR
+  signal dst_err, dst_err_reg : std_ulogic;
   signal sample_flits : std_ulogic;
 
   signal hwrite_reg : std_ulogic;
@@ -98,6 +104,25 @@ architecture rtl of ahbslv2noc is
   constant zero_ahb_flags : std_logic_vector(0 to NAHBSLV - 1) := (others => '0');
 
   constant this_noc_flit_pad : std_logic_vector(MAX_NOC_FLIT_SIZE - this_noc_flit_size downto 0) := (others => '0');
+
+  -- Payload widths (flit minus preamble) bounding every address copy.
+  constant COH_PAYLOAD_WIDTH  : integer := this_noc_flit_size - PREAMBLE_WIDTH;
+  constant MISC_PAYLOAD_WIDTH : integer := MISC_NOC_FLIT_SIZE - PREAMBLE_WIDTH;
+
+  -- Number of leading DDR entries in mem_info:
+  --  * retarget_for_dma = 1 (I/O tile Ethernet): tile_acc_mem_list, i.e. the
+  --    CFG_NMEM_TILE DDR tiles followed by the SLM tiles, whatever mem_hindex;
+  --  * mem_hindex = -1 without retargeting (CPU tile SLM proxy): tile_slm_list,
+  --    which holds no DDR tile, so a DRAM address is never accepted;
+  --  * otherwise (CPU tile DDR proxy): tile_mem_list, DDR tiles only.
+  function route_ddr_num return integer is
+  begin
+    if retarget_for_dma = 0 and mem_hindex = -1 then
+      return 0;
+    end if;
+    return CFG_NMEM_TILE;
+  end function route_ddr_num;
+  constant MEM_DDR_NUM : integer := route_ddr_num;
 
   -- attribute mark_debug : string;
   -- attribute mark_debug of dma_selected               : signal is "true";
@@ -132,6 +157,13 @@ begin  -- rtl
     variable mem_x, mem_y : local_yx;
     variable snd_to_mem : std_ulogic;
     variable adj_mem_hindex : integer range 0 to NAHBSLV - 1;
+    variable first_byte, last_byte : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+    variable route : noc_mem_route_t;
+    variable route_err : std_ulogic;
+    variable range_ok : boolean;
+    -- One guard bit above the address detects wrap past the address space.
+    variable last_guard : unsigned(GLOB_PHYS_ADDR_BITS downto 0);
+    variable addr_wide_v : std_logic_vector(this_noc_flit_size-1 downto 0);
   begin  -- process make_packet
     -- Get routing info
     mem_x := mem_info(0).x;
@@ -168,6 +200,54 @@ begin  -- rtl
       end if;
     end if;
     dst_is_mem <= snd_to_mem;
+
+    -- Full-address destination selection (wide systems only; 32-bit systems
+    -- keep the legacy BAR match above). HADDR is GLOB_PHYS_ADDR_BITS wide.
+    -- Anything that cannot be delivered faithfully is answered with an AHB
+    -- error instead of defaulting to a tile.
+    route_err := '0';
+    if GLOB_PHYS_ADDR_BITS > 32 then
+      first_byte := ahbsi.haddr;
+      last_byte  := ahbsi.haddr;
+      range_ok   := true;
+      -- WRAP4/8/16: the remote proxy walks the burst linearly, so wrapping
+      -- semantics would not be preserved.
+      if ahbsi.hburst(0) = '0' and ahbsi.hburst /= HBURST_SINGLE then
+        range_ok := false;
+      end if;
+      if snd_to_mem = '1' then
+        if retarget_for_dma = 1 and ahbsi.hwrite = '0' and dma_length > 0 then
+          -- DMA read: dma_length 32-bit words are fetched from HADDR.
+          last_guard := ('0' & unsigned(first_byte))
+                        + to_unsigned(dma_length * 4 - 1, GLOB_PHYS_ADDR_BITS + 1);
+          if last_guard(GLOB_PHYS_ADDR_BITS) = '1' then
+            range_ok := false;
+          end if;
+          last_byte := std_logic_vector(last_guard(GLOB_PHYS_ADDR_BITS - 1 downto 0));
+        else
+          -- The burst length is unknown at NONSEQ time, but an AHB burst
+          -- never crosses a 1 KiB boundary: require the rest of the 1 KiB
+          -- block to have the same owner as the first transfer.
+          for i in 0 to 6 loop
+            if i < to_integer(unsigned(ahbsi.hsize)) then
+              first_byte(i) := '0';
+            end if;
+          end loop;
+          last_byte(9 downto 0) := (others => '1');
+        end if;
+        route := noc_mem_route(mem_info, mem_num, MEM_DDR_NUM, first_byte, last_byte);
+        if route.valid and range_ok and noc_addr_fits(ahbsi.haddr, COH_PAYLOAD_WIDTH) then
+          mem_x := route.x;
+          mem_y := route.y;
+        else
+          route_err := '1';
+        end if;
+      elsif not (range_ok and noc_addr_fits(ahbsi.haddr, MISC_PAYLOAD_WIDTH)) then
+        -- Remote slaves are addressed with 32 bits on the misc plane.
+        route_err := '1';
+      end if;
+    end if;
+    dst_err <= route_err;
 
 
     -- Set message type
@@ -217,7 +297,13 @@ begin  -- rtl
     end if;
 
     -- Set address flit
-    payload_address(MISC_NOC_FLIT_SIZE-PREAMBLE_WIDTH-1 downto 0) <= ahbsi.haddr;
+    -- Explicit unsigned resize bounded by each plane's payload width. A
+    -- request whose address does not fit raises dst_err above and never
+    -- reaches the NoC, so no set bit is dropped here.
+    payload_address(MISC_PAYLOAD_WIDTH-1 downto 0) <= noc_addr_to_payload(ahbsi.haddr, MISC_PAYLOAD_WIDTH);
+    addr_wide_v := (others => '0');
+    addr_wide_v(COH_PAYLOAD_WIDTH-1 downto 0) := noc_addr_to_payload(ahbsi.haddr, COH_PAYLOAD_WIDTH);
+    payload_address_wide <= addr_wide_v;
 
     -- Create header flit
     reserved := (others => '0');
@@ -240,7 +326,9 @@ begin  -- rtl
       header_reg <= (others => '0');
       header_narrow_reg <= (others => '0');
       payload_address_reg <= (others => '0');
+      payload_address_wide_reg <= (others => '0');
       dst_is_mem_reg <= '0';
+      dst_err_reg <= '0';
       hwrite_reg <= '0';
       hsel_reg <= (others => '0');
       load_transaction_active <= '0';
@@ -249,7 +337,9 @@ begin  -- rtl
         header_reg <= header;
         header_narrow_reg <= header_narrow;
         payload_address_reg <= payload_address;
+        payload_address_wide_reg <= payload_address_wide;
         dst_is_mem_reg <= dst_is_mem;
+        dst_err_reg <= dst_err;
         hwrite_reg <= ahbsi.hwrite;
         hsel_reg <= ahbsi.hsel;
       end if;
@@ -268,7 +358,8 @@ begin  -- rtl
                           remote_ahbs_snd_full,
                           remote_ahbs_rcv_data_out, remote_ahbs_rcv_empty,
                           header_reg, header_narrow_reg, payload_address_reg,
-                          payload_length_reg, hwrite_reg, hsel_reg)
+                          payload_address_wide_reg,
+                          payload_length_reg, hwrite_reg, hsel_reg, dst_err_reg)
     variable payload_data : misc_noc_flit_type;
     variable sequential : std_ulogic;
     variable selected : std_ulogic;
@@ -276,6 +367,7 @@ begin  -- rtl
     variable coherence_rsp_rcv_preamble : noc_preamble_type;
     variable hrdata : std_logic_vector(AHBDW-1 downto 0);
     variable hready : std_ulogic;
+    variable hresp : std_logic_vector(1 downto 0);
   begin  -- process ahb_roundtrip
     ahbs_next <= ahbs_state;
     sample_flits <= '0';
@@ -328,6 +420,7 @@ begin  -- rtl
 
     hready := '1';
     hrdata := (others => '0');
+    hresp := HRESP_OKAY;
 
     case ahbs_state is
       when idle =>
@@ -353,6 +446,9 @@ begin  -- rtl
               load_done <= '1';
             end if;
           end if;
+        elsif dst_err_reg = '1' then
+          -- Nothing is sent to the NoC; start the two-cycle error response.
+          ahbs_next <= reply_error_wait;
         elsif dst_is_mem_reg = '1' then
           if coherence_req_full = '0' then
             coherence_req_data_in <= header_reg;
@@ -373,8 +469,8 @@ begin  -- rtl
           if coherence_req_full = '0' then
             coherence_req_data_in(this_noc_flit_size - 1 downto this_noc_flit_size - PREAMBLE_WIDTH) <=
               payload_address_reg(MISC_NOC_FLIT_SIZE - 1 downto MISC_NOC_FLIT_SIZE - PREAMBLE_WIDTH);
-            coherence_req_data_in(MISC_NOC_FLIT_SIZE - PREAMBLE_WIDTH - 1 downto 0) <=
-              payload_address_reg(MISC_NOC_FLIT_SIZE - PREAMBLE_WIDTH - 1 downto 0);
+            coherence_req_data_in(COH_PAYLOAD_WIDTH - 1 downto 0) <=
+              payload_address_wide_reg(COH_PAYLOAD_WIDTH - 1 downto 0);
             coherence_req_wrreq <= '1';
             if hwrite_reg = '1' then
               ahbs_next <= request_data;
@@ -480,6 +576,43 @@ begin  -- rtl
           end if;
         end if;
 
+      when reply_error_wait =>
+        hready := '0';
+        hresp := HRESP_ERROR;
+        ahbs_next <= reply_error;
+
+      when reply_error =>
+        -- Second error cycle (HREADY high): the master either cancels the
+        -- burst or presents its next transfer.
+        hresp := HRESP_ERROR;
+        if selected = '1' and ahbsi.htrans = HTRANS_NONSEQ then
+          sample_flits <= '1';
+          ahbs_next <= request_header;
+        elsif selected = '1' and ahbsi.htrans = HTRANS_SEQ then
+          -- The master continues the rejected burst: its remaining beats
+          -- were never sent to the NoC, so each of them fails as well
+          -- instead of being acknowledged with OKAY.
+          ahbs_next <= reply_error_wait;
+        elsif selected = '1' and ahbsi.htrans = HTRANS_BUSY then
+          ahbs_next <= reply_error_busy;
+        else
+          ahbs_next <= idle;
+        end if;
+
+      when reply_error_busy =>
+        -- BUSY inside a rejected burst: zero-wait OKAY (defaults), but keep
+        -- track of the burst so that a later SEQ beat is still rejected.
+        if selected = '1' and ahbsi.htrans = HTRANS_NONSEQ then
+          sample_flits <= '1';
+          ahbs_next <= request_header;
+        elsif selected = '1' and ahbsi.htrans = HTRANS_SEQ then
+          ahbs_next <= reply_error_wait;
+        elsif selected = '1' and ahbsi.htrans = HTRANS_BUSY then
+          ahbs_next <= reply_error_busy;
+        else
+          ahbs_next <= idle;
+        end if;
+
       when others =>
         hready := '0';
         ahbs_next <= idle;
@@ -490,6 +623,7 @@ begin  -- rtl
       if hsel_reg(i) = '1' then
         ahbso(i).hrdata <= hrdata;
         ahbso(i).hready <= hready;
+        ahbso(i).hresp <= hresp;
       end if;
     end loop;  -- i
 

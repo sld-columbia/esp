@@ -77,7 +77,27 @@ architecture rtl of axislv2noc is
   type axi_fsm is (idle, request_header, request_address,
                    request_length, request_data, reply_header,
                    reply_data, request_data_lsb, request_data_msb,
-                   reply_data_lsb, reply_data_msb, request_data_ack);
+                   reply_data_lsb, reply_data_msb, request_data_ack,
+                   decerr_wdata, decerr_bresp, decerr_rdata);
+
+  constant AXI_RESP_DECERR : std_logic_vector(1 downto 0) := "11";
+
+  -- Payload widths (flit minus preamble) bounding every address copy.
+  constant COH_PAYLOAD_WIDTH  : integer := this_noc_flit_size - PREAMBLE_WIDTH;
+  constant MISC_PAYLOAD_WIDTH : integer := MISC_NOC_FLIT_SIZE - PREAMBLE_WIDTH;
+
+  -- Number of leading DDR entries in mem_info. A proxy whose every port
+  -- targets memory (mem_axi_port = -1) without DMA retargeting is fed
+  -- tile_slm_list, which holds no DDR tile; all other instances carry the
+  -- CFG_NMEM_TILE DDR tiles first, optionally followed by SLM tiles.
+  function route_ddr_num return integer is
+  begin
+    if retarget_for_dma = 0 and mem_axi_port = -1 then
+      return 0;
+    end if;
+    return CFG_NMEM_TILE;
+  end function route_ddr_num;
+  constant MEM_DDR_NUM : integer := route_ddr_num;
 
   type transaction_type is record
     -- Selected master interfaces
@@ -104,6 +124,7 @@ architecture rtl of axislv2noc is
     addr_msb               : std_logic_vector(11 downto 0);
     hsize_msb              : std_ulogic;  -- distinguish HSIZE_WORD from HSIZE_DWORD
     dst_is_mem             : std_ulogic;
+    dec_err                : std_ulogic;  -- unmapped/unsupported: answer DECERR locally
     -- NoC flits
     header                 : std_logic_vector(this_noc_flit_size - 1 downto 0);
     header_narrow          : misc_noc_flit_type;
@@ -135,6 +156,7 @@ architecture rtl of axislv2noc is
     addr_msb               => (others => '0'),
     hsize_msb              => '0',
     dst_is_mem             => '0',
+    dec_err                => '0',
     header                 => (others => '0'),
     header_narrow          => (others => '0'),
     payload_address        => (others => '0'),
@@ -152,6 +174,11 @@ architecture rtl of axislv2noc is
 
   signal remote_ahbs_rcv_data_out_hold  : misc_noc_flit_type;
   signal sample_and_hold : std_ulogic;
+
+  -- R beats still owed for a read answered with DECERR
+  signal decerr_beats : unsigned(8 downto 0);
+  signal decerr_load  : std_ulogic;
+  signal decerr_step  : std_ulogic;
 
   -- attribute mark_debug : string;
 
@@ -176,6 +203,8 @@ begin  -- rtl
   make_packet: process (mosi, local_y, local_x)
     variable tran : transaction_type;
     variable adj_mem_axi_port : integer range 0 to NAHBSLV - 1;
+    variable envelope : noc_axi_envelope_t;
+    variable route    : noc_mem_route_t;
   begin  -- process make_packet
 
     -- Default
@@ -229,7 +258,8 @@ begin  -- rtl
     -- TODO: support larger address space / regions
     tran.addr_msb := tran.addr(GLOB_PHYS_ADDR_BITS - 1 downto GLOB_PHYS_ADDR_BITS - 12);
 
-    if mem_num /= 1 then
+    -- Legacy 12-bit BAR match; wider systems select the destination below.
+    if mem_num /= 1 and GLOB_PHYS_ADDR_BITS <= 32 then
       for i in 0 to mem_num - 1 loop
         -- Need to match which memory split is selected
         if ((tran.addr_msb xor conv_std_logic_vector(mem_info(i).haddr, 12))
@@ -251,6 +281,30 @@ begin  -- rtl
     else
       tran.mem_x := slv_x;
       tran.mem_y := slv_y;
+    end if;
+
+    -- Full-address destination selection: classify the whole burst envelope.
+    -- Memory requests must sit in one DRAM region or one low (SLM) BAR;
+    -- remote-slave requests are narrowed to 32 bits on the misc plane, so
+    -- they must lie below 4 GiB. Anything else is answered with DECERR.
+    if GLOB_PHYS_ADDR_BITS > 32 then
+      envelope := noc_axi_envelope(tran.addr, tran.len, tran.size, tran.burst);
+      -- The memory-side proxy only walks a burst in 4-byte or bus-word steps,
+      -- so a multi-beat byte/half-word burst would leave the checked range.
+      if unsigned(tran.len) > 1 and (tran.size = HSIZE_BYTE or tran.size = HSIZE_HWORD) then
+        envelope.valid := false;
+      end if;
+      if tran.dst_is_mem = '1' then
+        route := noc_mem_route(mem_info, mem_num, MEM_DDR_NUM, envelope.first, envelope.last);
+        if envelope.valid and route.valid and noc_addr_fits(tran.addr, COH_PAYLOAD_WIDTH) then
+          tran.mem_x := route.x;
+          tran.mem_y := route.y;
+        else
+          tran.dec_err := '1';
+        end if;
+      elsif not (envelope.valid and noc_low_range(envelope.first, envelope.last)) then
+        tran.dec_err := '1';
+      end if;
     end if;
 
     -- Set message type
@@ -314,10 +368,12 @@ begin  -- rtl
 
     -- Set address
     tran.payload_address(this_noc_flit_size-1 downto this_noc_flit_size-PREAMBLE_WIDTH) := PREAMBLE_BODY;
-    tran.payload_address(GLOB_PHYS_ADDR_BITS - 1 downto 0) := tran.addr;
+    -- Explicit resize bounded by the payload width; requests whose address
+    -- does not fit were flagged dec_err above and never reach the NoC.
+    tran.payload_address(COH_PAYLOAD_WIDTH - 1 downto 0) := noc_addr_to_payload(tran.addr, COH_PAYLOAD_WIDTH);
 
     tran.payload_address_narrow(MISC_NOC_FLIT_SIZE-1 downto MISC_NOC_FLIT_SIZE-PREAMBLE_WIDTH) := PREAMBLE_BODY;
-    tran.payload_address_narrow(MISC_NOC_FLIT_SIZE - PREAMBLE_WIDTH - 1 downto 0) := tran.addr(MISC_NOC_FLIT_SIZE - PREAMBLE_WIDTH - 1 downto 0);
+    tran.payload_address_narrow(MISC_PAYLOAD_WIDTH - 1 downto 0) := noc_addr_to_payload(tran.addr, MISC_PAYLOAD_WIDTH);
 
     -- Set length
     if tran.write = '1' then
@@ -350,7 +406,7 @@ begin  -- rtl
                           coherence_rsp_rcv_data_out, coherence_rsp_rcv_empty,
                           remote_ahbs_snd_full,
                           remote_ahbs_rcv_data_out, remote_ahbs_rcv_empty,
-                          remote_ahbs_rcv_data_out_hold)
+                          remote_ahbs_rcv_data_out_hold, decerr_beats)
     variable wdata                   : std_logic_vector(AHBDW - 1 downto 0);
     variable payload_data            : std_logic_vector(this_noc_flit_size - 1 downto 0);
     variable payload_data_narrow_lsb : misc_noc_flit_type;
@@ -368,6 +424,8 @@ begin  -- rtl
     next_state <= current_state;
     sample_flits <= '0';
     sample_and_hold <= '0';
+    decerr_load <= '0';
+    decerr_step <= '0';
 
     -- Response data flit (AXI Read)
     if transaction_reg.dst_is_mem = '1' then
@@ -519,7 +577,17 @@ begin  -- rtl
         end if;
 
       when request_header =>
-        if transaction_reg.dst_is_mem = '1' then
+        if transaction_reg.dec_err = '1' then
+          -- Accept the address beat; nothing is sent to the NoC.
+          if transaction_reg.write = '1' then
+            somi(transaction_reg.xindex).aw.ready <= '1';
+            next_state <= decerr_wdata;
+          else
+            somi(transaction_reg.xindex).ar.ready <= '1';
+            decerr_load <= '1';
+            next_state <= decerr_rdata;
+          end if;
+        elsif transaction_reg.dst_is_mem = '1' then
           if coherence_req_full = '0' then
             coherence_req_data_in <= transaction_reg.header;
             coherence_req_wrreq   <= '1';
@@ -713,6 +781,47 @@ begin  -- rtl
           end if;
         end if;
 
+      when decerr_wdata =>
+        -- Drain the write data of a rejected request up to WLAST.
+        slv_ready := '1';
+        if mst_valid = '1' and last = '1' then
+          next_state <= decerr_bresp;
+        end if;
+
+      when decerr_bresp =>
+        somi(transaction_reg.xindex).b.valid <= '1';
+        somi(transaction_reg.xindex).b.resp  <= AXI_RESP_DECERR;
+        if mst_bready = '1' then
+          if selected = '0' then
+            next_state <= idle;
+          else
+            sample_flits <= '1';
+            next_state <= request_header;
+          end if;
+        end if;
+
+      when decerr_rdata =>
+        -- One R beat per requested beat, RLAST on the final one.
+        slv_valid := '1';
+        somi(transaction_reg.xindex).r.resp <= AXI_RESP_DECERR;
+        somi(transaction_reg.xindex).r.data <= (others => '0');
+        if decerr_beats = 1 then
+          somi(transaction_reg.xindex).r.last <= '1';
+        else
+          somi(transaction_reg.xindex).r.last <= '0';
+        end if;
+        if mst_ready = '1' then
+          decerr_step <= '1';
+          if decerr_beats = 1 then
+            if selected = '0' then
+              next_state <= idle;
+            else
+              next_state   <= request_header;
+              sample_flits <= '1';
+            end if;
+          end if;
+        end if;
+
       when others =>
         next_state <= idle;
 
@@ -730,8 +839,14 @@ begin  -- rtl
       current_state <= idle;
       transaction_reg <= transaction_none;
       remote_ahbs_rcv_data_out_hold <= (others => '0');
+      decerr_beats <= (others => '0');
     elsif clk'event and clk = '1' then  -- rising clock edge
       current_state <= next_state;
+      if decerr_load = '1' then
+        decerr_beats <= unsigned(transaction_reg.len);
+      elsif decerr_step = '1' then
+        decerr_beats <= decerr_beats - 1;
+      end if;
       if sample_flits = '1' then
         transaction_reg <= transaction;
       end if;

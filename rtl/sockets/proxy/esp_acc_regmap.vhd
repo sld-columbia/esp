@@ -4,8 +4,13 @@
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
+use work.esp_global.all;
 
 package esp_acc_regmap is
+
+  -- Number of contiguous bytes in the first mapped DRAM region of a request.
+  -- A zero return means that no byte can be admitted.
+  function dram_segment_bytes(first_byte, requested : unsigned) return unsigned;
 
   constant MAXREGNUM : integer := 128;
   type bank_type is array (natural range <>) of std_logic_vector(31 downto 0);
@@ -138,6 +143,21 @@ package esp_acc_regmap is
 end esp_acc_regmap;
 
 package body esp_acc_regmap is
+
+  function dram_segment_bytes(first_byte, requested : unsigned) return unsigned is
+    variable available : unsigned(64 downto 0);
+    variable home : integer;
+  begin
+    home := dram_region_index(std_logic_vector(first_byte), std_logic_vector(first_byte));
+    if home < 0 then
+      return to_unsigned(0, requested'length);
+    end if;
+    available := resize(unsigned(DRAM_REGIONS(home).last_byte), available'length) - first_byte + 1;
+    if available < requested then
+      return resize(available, requested'length);
+    end if;
+    return requested;
+  end;
 
   function right_shift (
     signal in_vect : std_logic_vector(31 downto 0);

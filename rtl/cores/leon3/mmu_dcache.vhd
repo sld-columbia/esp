@@ -1558,6 +1558,8 @@ begin
       ctx(i) := r.mmctrl1.ctx;
       ptag(i)(TAG_HIGH downto TAG_LOW) := newptag(TAG_HIGH downto TAG_LOW);
     end loop;
+    if r.dstate = idle then dcrami.fill_idle <= '1';
+    else dcrami.fill_idle <= '0'; end if;
     dcrami.tag <= tag;          -- virtual tag
     dcrami.ptag <= ptag;        -- physical tag
     dcrami.ctx <= ctx;          -- context

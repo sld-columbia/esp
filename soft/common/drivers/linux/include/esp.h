@@ -45,6 +45,8 @@ struct esp_access {
     #include <linux/device.h>
     #include <linux/module.h>
     #include <linux/mutex.h>
+    #include <linux/spinlock.h>
+    #include <linux/kref.h>
     #include <linux/cdev.h>
     #include <linux/list.h>
 
@@ -69,7 +71,7 @@ struct esp_driver {
 
 struct esp_device {
     struct list_head list;
-    struct cdev cdev;
+    struct cdev *cdev;
     struct device *pdev; /* parent device */
     struct device *dev;  /* associated device */
     struct mutex lock;
@@ -88,6 +90,24 @@ struct esp_device {
     unsigned int in_place;
     unsigned int reuse_factor;
     bool third_party;
+    /* The registration and each active ioctl hold a reference. */
+    struct kref io_refs;
+    struct completion io_drained;
+    /* The device mutex protects the configured registers/table and buffer identity. */
+    bool armed;
+    struct contig_desc *cfg_contig; /* Strong reference for configure-only jobs */
+    contig_khandle_t last_handle;
+    u64 last_id; /* Reject allocator handle reuse after synchronous jobs */
+    /* The IRQ and submitter serialize CMD and the in-flight job with job_lock. */
+    spinlock_t job_lock;
+    bool busy;
+    struct contig_desc *job_contig;
+    /* PA48 device-owned table and optional named reserved-memory pool. */
+    bool pt_pool;
+    bool pa48;         /* engine takes a 48-bit PT address and 64-bit PT entries */
+    __le64 *pt;        /* device-owned coherent page table */
+    dma_addr_t pt_dma; /* DMA address of the page table */
+    unsigned int pt_entries;
 };
 
 struct esp_status {

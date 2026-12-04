@@ -21,7 +21,7 @@ THE SOFTWARE.
 
 */
 
-// Language: Verilog 2001
+// Language: SystemVerilog
 
 `resetall
 `timescale 1ns / 1ps
@@ -42,7 +42,8 @@ module axi_ram_sim_model #
     parameter ADDR_WIDTH = 32,
     parameter STRB_WIDTH = (DATA_WIDTH/8),
     parameter ID_WIDTH = 8,
-    parameter PIPELINE_OUTPUT = 0 // Extra pipeline register on output  
+    parameter PIPELINE_OUTPUT = 0, // Extra pipeline register on output
+    parameter [31:0] BOOT_BASE = 32'h8000_0000
 )
 (
     input  wire                   clk,
@@ -84,20 +85,6 @@ module axi_ram_sim_model #
     output wire                    s_axi_rvalid,
     input  wire                    s_axi_rready
 );
-
-// RAM initialization
-initial begin
-	if (STRB_WIDTH == 8) begin
-        if (GLOB_CPU_ARCH == cva6)
-        $readmemh("../soft-build/cva6/ram.vhx", mem);
-        else
-        $readmemh("../soft-build/ariane/ram.vhx", mem);
-    end
-	else if (STRB_WIDTH == 4 && GLOB_CPU_RISCV == 0)
-		$readmemh("../soft-build/leon3/ram.vhx", mem);
-	else
-		$readmemh("../soft-build/ibex/ram.vhx", mem);	
-end
 
 localparam [0:0]
     READ_STATE_IDLE = 1'd0,
@@ -150,15 +137,62 @@ localparam abits = $clog2(kbytes) + 10 - $clog2(STRB_WIDTH);
 // (* RAM_STYLE="BLOCK" *)
 reg [DATA_WIDTH-1:0] mem[2**abits-1 : 0]; //Changes -ADDR_WIDTH
 
-wire [`VALID_ADDR_WIDTH-1:0] s_axi_awaddr_valid = s_axi_awaddr		>> (ADDR_WIDTH - `VALID_ADDR_WIDTH);
-wire [`VALID_ADDR_WIDTH-1:0] s_axi_araddr_valid = s_axi_araddr		>> (ADDR_WIDTH - `VALID_ADDR_WIDTH);
-wire [`VALID_ADDR_WIDTH-1:0] read_addr_valid	= read_addr_reg		>> (ADDR_WIDTH - `VALID_ADDR_WIDTH);
-wire [`VALID_ADDR_WIDTH-1:0] write_addr_valid	= write_addr_reg	>> (ADDR_WIDTH - `VALID_ADDR_WIDTH);
+// RAM initialization
+initial begin
+	if (STRB_WIDTH == 8) begin
+        if (GLOB_CPU_ARCH == cva6)
+        $readmemh("../soft-build/cva6/ram.vhx", mem);
+        else
+        $readmemh("../soft-build/ariane/ram.vhx", mem);
+    end
+	else if (STRB_WIDTH == 4 && GLOB_CPU_RISCV == 0)
+		$readmemh("../soft-build/leon3/ram.vhx", mem);
+	else
+		$readmemh("../soft-build/ibex/ram.vhx", mem);
+end
 
+wire [abits-1:0] actual_read_address  = read_addr_reg[$clog2(STRB_WIDTH) +: abits];
+wire [abits-1:0] actual_write_address = write_addr_reg[$clog2(STRB_WIDTH) +: abits];
+wire write_dense;
 
-// Address needs to be divided by 4 (leon) or 8 (ariane) since each address stores 4 or 8 words of data (offset)
-wire [abits-1:0] actual_read_address  = read_addr_valid[abits + $clog2(STRB_WIDTH) - 1 : $clog2(STRB_WIDTH)]; 
-wire [abits-1:0] actual_write_address = write_addr_valid[abits + $clog2(STRB_WIDTH) - 1 : $clog2(STRB_WIDTH)]; 
+generate
+    if (ADDR_WIDTH > 32) begin : wide_backing
+        // Keep ram.vhx at the low boot address. All other controller words
+        // have independent backing, including equal offsets in the two windows.
+        typedef logic [ADDR_WIDTH-1:$clog2(STRB_WIDTH)] word_index_t;
+        reg [DATA_WIDTH-1:0] sparse_mem[word_index_t];
+        wire word_index_t read_key = read_addr_reg[ADDR_WIDTH-1:$clog2(STRB_WIDTH)];
+        wire word_index_t write_key = write_addr_reg[ADDR_WIDTH-1:$clog2(STRB_WIDTH)];
+        localparam [ADDR_WIDTH-1:0] BootEnd = ADDR_WIDTH'(BOOT_BASE) + kbytes * 1024;
+        wire read_dense = read_addr_reg >= BOOT_BASE && read_addr_reg < BootEnd;
+        assign write_dense = write_addr_reg >= BOOT_BASE && write_addr_reg < BootEnd;
+        // XSim requires blocking associative-array updates. Register the read
+        // before the write in the same process to retain read-before-write semantics.
+        always @(posedge clk) begin : sparse_access
+            reg [DATA_WIDTH-1:0] word_data;
+            if (!rst) s_axi_rdata_reg <= 0;
+            else if (mem_rd_en) begin
+                if (read_dense) s_axi_rdata_reg <= mem[actual_read_address];
+                else if ($isunknown(read_key)) s_axi_rdata_reg <= 'x;
+                else if (sparse_mem.exists(read_key)) s_axi_rdata_reg <= sparse_mem[read_key];
+                else s_axi_rdata_reg <= 'x;
+            end
+            if (mem_wr_en && !write_dense && |s_axi_wstrb && !$isunknown(write_key)) begin
+                word_data = sparse_mem.exists(write_key) ? sparse_mem[write_key] : 'x;
+                for (integer lane = 0; lane < STRB_WIDTH; lane = lane + 1)
+                    if (s_axi_wstrb[lane])
+                        word_data[lane*8 +: 8] = s_axi_wdata[lane*8 +: 8];
+                sparse_mem[write_key] = word_data;
+            end
+        end
+    end else begin : legacy_backing
+        assign write_dense = 1'b1;
+        always @(posedge clk) begin
+            if (!rst) s_axi_rdata_reg <= 0;
+            else if (mem_rd_en) s_axi_rdata_reg <= mem[actual_read_address];
+        end
+    end
+endgenerate
 
 assign s_axi_awready	= s_axi_awready_reg;
 assign s_axi_wready		= s_axi_wready_reg;
@@ -216,7 +250,7 @@ always @* begin
                 write_size_next = s_axi_awsize < $clog2(STRB_WIDTH) ? s_axi_awsize : $clog2(STRB_WIDTH);
                 write_burst_next = s_axi_awburst;
 
-				if (write_size_next != $clog2(STRB_WIDTH)) begin 
+				if (ADDR_WIDTH <= 32 && write_size_next != $clog2(STRB_WIDTH)) begin
 
 					address = s_axi_awaddr % 4;
 
@@ -304,17 +338,8 @@ always @(posedge clk) begin
     s_axi_bvalid_reg <= s_axi_bvalid_next;
 
     for (i = 0; i < STRB_WIDTH; i = i + 1) begin
-        if (mem_wr_en & s_axi_wstrb[i]) begin
-		if (strob_flag != 0) begin
-					//mem[write_addr_valid/4 - 32'h10000000][`WORD_SIZE*((i+strob_flag)%`WORD_WIDTH) +: `WORD_SIZE] <= s_axi_wdata[`WORD_SIZE*i +: `WORD_SIZE]; // - 32'h40000000
-					//mem[write_addr_valid/4 - 32'h10000000][`WORD_SIZE*(i%`WORD_WIDTH) +: `WORD_SIZE] <= s_axi_wdata[`WORD_SIZE*i +: `WORD_SIZE];
-					mem[actual_write_address][`WORD_SIZE*(i%STRB_WIDTH) +: `WORD_SIZE] <= s_axi_wdata[`WORD_SIZE*i +: `WORD_SIZE];
-		end
-		else begin
-			//mem[write_addr_valid/4 - 32'h10000000][`WORD_SIZE*i +: `WORD_SIZE] <= s_axi_wdata[`WORD_SIZE*i +: `WORD_SIZE];
-			mem[actual_write_address][`WORD_SIZE*i +: `WORD_SIZE] <= s_axi_wdata[`WORD_SIZE*i +: `WORD_SIZE];
-		end
-        end
+        if (mem_wr_en && write_dense && s_axi_wstrb[i])
+            mem[actual_write_address][8*i +: 8] <= s_axi_wdata[8*i +: 8];
     end
 
     if (!rst) begin
@@ -373,7 +398,7 @@ always @* begin
                 s_axi_rid_next = read_id_reg;
                 s_axi_rlast_next = read_count_reg == 0;
                 if (read_burst_reg != 2'b00) begin
-                    read_addr_next = read_addr_reg + STRB_WIDTH; // TODO: Processor will always request +4 addresses //read_addr_incr;//(2**read_size_next);
+                    read_addr_next = read_addr_reg + (ADDR_WIDTH > 32 ? (1 << read_size_reg) : STRB_WIDTH);
 					if (flag) begin
 						$display(read_size_next);
 						$display(read_addr_reg);
@@ -410,13 +435,12 @@ always @(posedge clk) begin
 
     if (mem_rd_en) begin
 		if (flag) begin
-			$display(read_addr_valid);
+			$display(read_addr_reg);
 			//$display(read_addr_valid/4 - 32'h10000000);
 			$display(actual_read_address);		
 		end
 		if(actual_read_address == 18'h012C0)
 			$display("Time %t Breakaway address %h ", $time, actual_read_address);
-		s_axi_rdata_reg <= mem[actual_read_address];    
 	end
 
     if (!s_axi_rvalid_pipe_reg || s_axi_rready) begin
@@ -431,7 +455,6 @@ always @(posedge clk) begin
         s_axi_arready_reg <= 1'b0;
         s_axi_rvalid_reg <= 1'b0;
         s_axi_rvalid_pipe_reg <= 1'b0;
-        s_axi_rdata_reg <= 0;
     end
 end
 

@@ -764,7 +764,10 @@ package tile is
         narrow_noc          : integer; 
         cacheline           : integer;
         this_coh_flit_size  : integer;
-        dma_multi_ot        : integer);
+        dma_multi_ot        : integer;
+        native_dma_fence    : integer := CFG_CACHE_DMA_FENCE;
+        noc_xlen            : integer := CFG_XLEN;
+        noc_ylen            : integer := CFG_YLEN);
       port (
         ACLK        : in std_ulogic;
         ARESETn     : in std_ulogic;
@@ -839,7 +842,8 @@ package tile is
       exp_registers      : integer range 0 to 1;
       scatter_gather     : integer range 0 to 1;
       has_l2             : integer range 0 to 1;
-      tlb_entries        : integer);
+      tlb_entries        : integer;
+      native_dma_fence   : integer := CFG_CACHE_DMA_FENCE);
     port (
       rst                           : in  std_ulogic;
       clk                           : in  std_ulogic;
@@ -929,6 +933,7 @@ package tile is
       wr_length            : in  std_logic_vector(31 downto 0);
       src_is_p2p           : in  std_ulogic;
       dst_is_p2p           : in  std_ulogic;
+      translation_fault    : out std_ulogic;
       dma_tran_start       : out std_ulogic;
       dma_tran_header_sent : in  std_ulogic;
       dma_tran_done        : in  std_ulogic;

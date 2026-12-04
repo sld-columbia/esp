@@ -99,6 +99,9 @@ end;
 
 architecture rtl of tile_cpu is
 
+  constant RISCV_TOHOST : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0) :=
+    std_logic_vector(resize(unsigned'(x"80001000"), GLOB_PHYS_ADDR_BITS));
+
   -- Tile synchronous reset
   signal rst : std_ulogic;
 
@@ -298,13 +301,21 @@ architecture rtl of tile_cpu is
       return std_logic_vector is
     begin
       if CFG_L2_ENABLE /= 0 then
-        return X"0000_0000" & DRAM_LENGTH;
+        return X"0000_0000" & DRAM_LOW_LENGTH;
       else
-        return X"0000_0000" & '0' & DRAM_LENGTH(31 downto 1);
+        return X"0000_0000" & '0' & DRAM_LOW_LENGTH(31 downto 1);
       end if;
     end;
 
   constant ariane_cacheable_len : std_logic_vector(63 downto 0) := set_ariane_cacheable_len;
+
+  function high_cacheable_length return std_logic_vector is
+  begin
+    if CFG_L2_ENABLE /= 0 then
+      return DRAM_HIGH_LENGTH;
+    end if;
+    return X"0000_0000_0000_0000";
+  end function;
 
   function set_ariane_slmddr_len
     return std_logic_vector is
@@ -435,6 +446,7 @@ begin
     generic map (defmast => CFG_DEFMST, split => CFG_SPLIT,
                  rrobin  => CFG_RROBIN, ioaddr => CFG_AHBIO, fpnpen => CFG_FPNPEN,
                  nahbm   => maxahbm, nahbs => maxahbs,
+                 wide_ddr_ports => (0 to CFG_NMEM_TILE - 1 => ddr_hindex(0)),
                  cfgmask => ahb_cfgmask)
     port map (rst, tile_clk, ahbmi, ahbmo, ahbsi, ctrl_ahbso);
 
@@ -644,9 +656,9 @@ begin
                  CFG_DLOCK, CFG_DSNOOP, CFG_ILRAMEN, CFG_ILRAMSZ, CFG_ILRAMADDR, CFG_DLRAMEN,
                  CFG_DLRAMSZ, CFG_DLRAMADDR, CFG_MMUEN, CFG_ITLBNUM, CFG_DTLBNUM, CFG_TLB_TYPE, CFG_TLB_REP,
                  CFG_LDDEL, disas, CFG_ITBSZ, CFG_PWD, CFG_SVT, CFG_RSTADDR, CFG_NCPU_TILE-1,
-                 CFG_DFIXED, CFG_SCAN, CFG_MMU_PAGE, CFG_BP)
+                 CFG_DFIXED, CFG_SCAN, CFG_MMU_PAGE, CFG_BP, l1_retirement => CFG_CACHE_DMA_FENCE * CFG_L2_ENABLE)
     port map (tile_clk, cpurstn, this_cpu_id, ahbmi, ahbmo(0), ahbsi, ahbso, dflush,
-              irqi, irqo_int, dbgi, dbgo);
+              irqi, irqo_int, dbgi, dbgo, ace_req, ace_resp);
 
   dbgi <= dbgi_none;
   cpuerr <= not dbgo.error;
@@ -706,7 +718,10 @@ begin
         SLMDDRBase       => X"0000_0000" & SLMDDR_BASE,
         SLMDDRLength     => ariane_slmddr_len,  -- Reserving up to 1GB; disabled when no SLMDDR tile exists
         DRAMBase         => X"0000_0000" & conv_std_logic_vector(ddr_haddr(0), 12) & X"0_0000",
-        DRAMLength       => X"0000_0000" & DRAM_LENGTH,
+        DRAMLength       => X"0000_0000" & DRAM_LOW_LENGTH,
+        DRAMHighBase     => DRAM_HIGH_BASE,
+        DRAMHighLength   => DRAM_HIGH_LENGTH,
+        DRAMHighCachedLength => high_cacheable_length,
         DRAMCachedLength => ariane_cacheable_len)  
       port map (
         clk         => tile_clk,
@@ -738,7 +753,7 @@ begin
 
     -- exit() writes to this address right before completing the program
     -- Next instruction is a jump to current PC.
-    cpuerr <= '1' when cpu_drami.aw.addr = X"80001000" and cpu_drami.aw.valid = '1' else '0';
+    cpuerr <= '1' when cpu_drami.aw.addr = RISCV_TOHOST and cpu_drami.aw.valid = '1' else '0';
 
     -- RISC-V PLIC/CLINT outputs
     irq       <= irqi.irl(1 downto 0);
@@ -767,7 +782,10 @@ begin
         SLMDDRBase       => X"0000_0000" & SLMDDR_BASE,
         SLMDDRLength     => ariane_slmddr_len,
         DRAMBase         => X"0000_0000" & conv_std_logic_vector(ddr_haddr(0), 12) & X"0_0000",
-        DRAMLength       => X"0000_0000" & DRAM_LENGTH,
+        DRAMLength       => X"0000_0000" & DRAM_LOW_LENGTH,
+        DRAMHighBase     => DRAM_HIGH_BASE,
+        DRAMHighLength   => DRAM_HIGH_LENGTH,
+        DRAMHighCachedLength => high_cacheable_length,
         DRAMCachedLength => ariane_cacheable_len)
       port map (
         clk         => tile_clk,
@@ -799,7 +817,7 @@ begin
 
     -- exit() writes to this address right before completing the program
     -- Next instruction is a jump to current PC.
-    cpuerr <= '1' when cpu_drami.aw.addr = X"80001000" and cpu_drami.aw.valid = '1' else '0';
+    cpuerr <= '1' when cpu_drami.aw.addr = RISCV_TOHOST and cpu_drami.aw.valid = '1' else '0';
 
     -- RISC-V PLIC/CLINT outputs
     irq       <= irqi.irl(1 downto 0);
@@ -928,7 +946,9 @@ begin
     ahbso(ddr_hindex(0)) <= cache_ahbso;
     cache_ahbsi <= ahbsi;
 
-    ace_resp <= ace_resp_none;
+    ibex_snoop: if GLOB_CPU_ARCH = ibex generate
+      ace_resp <= ace_resp_none;
+    end generate;
 
     -- Remote uncached slaves
     ahbslv2noc_1 : ahbslv2noc

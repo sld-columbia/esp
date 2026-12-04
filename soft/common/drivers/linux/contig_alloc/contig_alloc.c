@@ -29,6 +29,9 @@
 #include <linux/stat.h>
 #include <linux/err.h>
 #include <linux/mm.h>
+#include <linux/kref.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 
 #include <linux/uaccess.h>
 
@@ -41,8 +44,25 @@ struct contig_chunk {
 };
 
 struct contig_file {
-    struct list_head desc_list;
+    struct list_head desc_list; /* protected by contig_lock */
 };
+
+/*
+ * Allocator-private state of a descriptor. The descriptor, its table and the
+ * chunks behind it are recycled only when the last reference is dropped. The
+ * owner (the file that allocated it or an in-kernel caller of contig_alloc())
+ * holds one reference; so does every userspace mapping (VMA) of the buffer,
+ * and every device that has the buffer staged or is running a job on it.
+ */
+struct contig_buf {
+    struct contig_desc desc; /* the khandle is the address of this member */
+    struct kref refs;
+    bool freed;                 /* dropped by its owner: no new lookups (contig_lock) */
+    u64 id;                     /* never reused, unlike the khandle */
+    struct list_head reap_node; /* head: contig_reap_list */
+};
+
+#define to_contig_buf(_desc) container_of(_desc, struct contig_buf, desc)
 
 #define PFX "contig_alloc: "
 
@@ -65,6 +85,13 @@ static LIST_HEAD(desc_list);
 static struct list_head inactive_chunks[MAX_DDR_NODES];
 static unsigned long mem_allocated[MAX_DDR_NODES];
 static caddr_t bp_buf __maybe_unused;
+static u64 contig_next_id; /* protected by contig_lock */
+
+/* Descriptors whose last reference was dropped, waiting to be recycled */
+static DEFINE_SPINLOCK(contig_reap_lock);
+static LIST_HEAD(contig_reap_list);
+static void contig_reap(struct work_struct *work);
+static DECLARE_WORK(contig_reap_work, contig_reap);
 
 static int contig_open(struct inode *, struct file *);
 static int contig_release(struct inode *, struct file *);
@@ -81,10 +108,14 @@ static const struct file_operations contig_fops = {
 
 static struct contig_desc *contig_alloc_descriptor(unsigned int n_chunks)
 {
+    struct contig_buf *buf;
     struct contig_desc *desc;
 
-    desc = kmalloc(sizeof(*desc), GFP_KERNEL);
-    if (unlikely(desc == NULL)) return ERR_PTR(-ENOMEM);
+    buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+    if (unlikely(buf == NULL)) return ERR_PTR(-ENOMEM);
+    desc = &buf->desc;
+    kref_init(&buf->refs); /* the owner's reference */
+    INIT_LIST_HEAD(&desc->file_node);
 
     desc->arr = kmalloc_array(n_chunks, sizeof(*desc->arr), GFP_KERNEL);
     if (unlikely(desc->arr == NULL)) goto err_arr;
@@ -98,8 +129,7 @@ static struct contig_desc *contig_alloc_descriptor(unsigned int n_chunks)
     if (unlikely(dma_mapping_error(NULL, desc->arr_dma_addr))) goto err_dma;
 
 #ifndef __riscv
-    dma_sync_single_for_cpu(NULL, desc->arr_dma_addr, n_chunks * sizeof(*desc->arr),
-                            DMA_TO_DEVICE);
+    dma_sync_single_for_cpu(NULL, desc->arr_dma_addr, n_chunks * sizeof(*desc->arr), DMA_TO_DEVICE);
 #endif
 
     desc->n = n_chunks;
@@ -109,7 +139,7 @@ static struct contig_desc *contig_alloc_descriptor(unsigned int n_chunks)
 err_dma:
     kfree(desc->arr);
 err_arr:
-    kfree(desc);
+    kfree(buf);
     return ERR_PTR(-ENOMEM);
 }
 
@@ -119,7 +149,7 @@ static void contig_free_descriptor(struct contig_desc *desc)
     dma_unmap_single(NULL, desc->arr_dma_addr, desc->n * sizeof(*desc->arr), DMA_TO_DEVICE);
 #endif
     kfree(desc->arr);
-    kfree(desc);
+    kfree(to_contig_buf(desc));
 }
 
 static int get_next_ddr_node(int ddr_node, int first_ddr_node)
@@ -308,6 +338,7 @@ static struct contig_desc *__contig_alloc_chunks(const struct contig_alloc_param
                                DMA_TO_DEVICE);
 #endif
 
+    to_contig_buf(desc)->id = ++contig_next_id;
     list_add(&desc->desc_node, &desc_list);
     return desc;
 }
@@ -324,8 +355,8 @@ static struct contig_desc *__contig_alloc(const struct contig_alloc_params *para
 
     if (size > mem_free) return ERR_PTR(-ENOMEM);
 
-    n_chunks = DIV_ROUND_UP(size, chunk_size);
-    BUG_ON(n_chunks > mem_free / chunk_size);
+    if ((size - 1) / chunk_size >= UINT_MAX) return ERR_PTR(-E2BIG);
+    n_chunks = 1 + (size - 1) / chunk_size;
     return __contig_alloc_chunks(params, n_chunks);
 }
 
@@ -335,6 +366,9 @@ struct contig_desc *contig_alloc(const struct contig_alloc_params *params, unsig
 
     if (unlikely(size == 0)) return ERR_PTR(-EINVAL);
 
+    /* Chunks released from IRQ context are recycled by the workqueue */
+    flush_work(&contig_reap_work);
+
     mutex_lock(&contig_lock);
     ret = __contig_alloc(params, size);
     mutex_unlock(&contig_lock);
@@ -343,7 +377,8 @@ struct contig_desc *contig_alloc(const struct contig_alloc_params *params, unsig
 }
 EXPORT_SYMBOL_GPL(contig_alloc);
 
-void __contig_free(struct contig_desc *desc)
+/* Called with contig_lock held, once the last reference is gone */
+static void __contig_free(struct contig_desc *desc)
 {
     struct contig_chunk *ch, *nxt;
     unsigned int deallocated = 0;
@@ -360,31 +395,126 @@ void __contig_free(struct contig_desc *desc)
     contig_free_descriptor(desc);
 }
 
+/* Recycle the descriptors whose last reference has been dropped */
+static void contig_reap(struct work_struct *work)
+{
+    struct contig_buf *buf, *nxt;
+    LIST_HEAD(list);
+
+    spin_lock_irq(&contig_reap_lock);
+    list_splice_init(&contig_reap_list, &list);
+    spin_unlock_irq(&contig_reap_lock);
+
+    mutex_lock(&contig_lock);
+    list_for_each_entry_safe(buf, nxt, &list, reap_node)
+    {
+        list_del(&buf->reap_node);
+        __contig_free(&buf->desc);
+    }
+    mutex_unlock(&contig_lock);
+}
+
+/*
+ * Drop a reference taken with contig_desc_get(). Safe in any context, hard IRQ
+ * included: the chunks are recycled by a workqueue after the last reference.
+ */
+static void contig_schedule_reap(struct kref *refs)
+{
+    struct contig_buf *buf = container_of(refs, struct contig_buf, refs);
+    unsigned long flags;
+
+    spin_lock_irqsave(&contig_reap_lock, flags);
+    list_add_tail(&buf->reap_node, &contig_reap_list);
+    spin_unlock_irqrestore(&contig_reap_lock, flags);
+    schedule_work(&contig_reap_work);
+}
+void contig_desc_put(struct contig_desc *desc)
+{
+    kref_put(&to_contig_buf(desc)->refs, contig_schedule_reap);
+}
+EXPORT_SYMBOL_GPL(contig_desc_put);
+
+/* The owner gives up @buf: no new lookups. Called with contig_lock held. */
+static void __contig_disown(struct contig_buf *buf)
+{
+    buf->freed = true;
+    list_del_init(&buf->desc.file_node);
+}
+
+/*
+ * Give up the owner's reference. The chunks are recycled before returning,
+ * unless a device is still running a job on them: in that case they are
+ * recycled when that job terminates.
+ */
 void contig_free(struct contig_desc *desc)
 {
     mutex_lock(&contig_lock);
-    __contig_free(desc);
+    __contig_disown(to_contig_buf(desc));
     mutex_unlock(&contig_lock);
+
+    contig_desc_put(desc);
+    flush_work(&contig_reap_work);
 }
 EXPORT_SYMBOL_GPL(contig_free);
 
-/*
- * Check that this is a valid desc. Ideally we'd also make sure that the calling
- * process owns the contig buffer. But for now this will do.
- */
-struct contig_desc *contig_khandle_to_desc(contig_khandle_t khandle)
+/* Find a descriptor that its owner has not freed. Called with contig_lock held. */
+static struct contig_buf *__contig_lookup(contig_khandle_t khandle)
 {
     struct contig_desc *handle = (struct contig_desc *)khandle;
     struct contig_desc *desc;
 
-    mutex_lock(&contig_lock);
     list_for_each_entry(desc, &desc_list, desc_node)
     {
-        if (desc == handle) break;
+        if (desc == handle) return to_contig_buf(desc)->freed ? NULL : to_contig_buf(desc);
+    }
+    return NULL;
+}
+
+/*
+ * Look up a live descriptor and take a reference to it, to be dropped with
+ * contig_desc_put(). The chunks and the table of the descriptor stay valid
+ * until then, even if userspace frees the buffer or closes its file.
+ * @id, if not NULL, is set to an identifier of the buffer that, unlike the
+ * khandle, is never reused.
+ */
+struct contig_desc *contig_desc_get(contig_khandle_t khandle, u64 *id)
+{
+    struct contig_buf *buf;
+
+    mutex_lock(&contig_lock);
+    buf = __contig_lookup(khandle);
+    if (buf) {
+        kref_get(&buf->refs);
+        if (id) *id = buf->id;
     }
     mutex_unlock(&contig_lock);
 
-    return desc == handle ? desc : NULL;
+    return buf ? &buf->desc : NULL;
+}
+EXPORT_SYMBOL_GPL(contig_desc_get);
+
+/*
+ * Duplicate a reference that the caller already owns; to be dropped with
+ * contig_desc_put(). Safe in any context.
+ */
+void contig_desc_hold(struct contig_desc *desc) { kref_get(&to_contig_buf(desc)->refs); }
+EXPORT_SYMBOL_GPL(contig_desc_hold);
+
+/*
+ * Check that this is a valid desc. Ideally we'd also make sure that the calling
+ * process owns the contig buffer. But for now this will do.
+ * No reference is taken: the descriptor may be freed at any time. Callers that
+ * hand the buffer to a device must use contig_desc_get() instead.
+ */
+struct contig_desc *contig_khandle_to_desc(contig_khandle_t khandle)
+{
+    struct contig_buf *buf;
+
+    mutex_lock(&contig_lock);
+    buf = __contig_lookup(khandle);
+    mutex_unlock(&contig_lock);
+
+    return buf ? &buf->desc : NULL;
 }
 EXPORT_SYMBOL_GPL(contig_khandle_to_desc);
 
@@ -468,12 +598,23 @@ static int contig_release(struct inode *inode, struct file *file)
 {
     struct contig_file *priv = file->private_data;
     struct contig_desc *desc, *nxt;
+    LIST_HEAD(list);
 
+    mutex_lock(&contig_lock);
     list_for_each_entry_safe(desc, nxt, &priv->desc_list, file_node)
     {
-        list_del(&desc->file_node);
-        contig_free(desc);
+        __contig_disown(to_contig_buf(desc));
+        list_add(&desc->file_node, &list);
     }
+    mutex_unlock(&contig_lock);
+
+    /* Buffers still in use by a device are recycled when its job terminates */
+    list_for_each_entry_safe(desc, nxt, &list, file_node)
+    {
+        list_del_init(&desc->file_node);
+        contig_desc_put(desc);
+    }
+    flush_work(&contig_reap_work);
     kfree(priv);
     return 0;
 }
@@ -530,14 +671,16 @@ static long contig_alloc_ioctl(struct file *file, void __user *arg)
         contig_free(desc);
         return -EFAULT;
     }
+    mutex_lock(&contig_lock);
     list_add(&desc->file_node, &priv->desc_list);
+    mutex_unlock(&contig_lock);
     return 0;
 }
 
 static long contig_free_ioctl(struct file *file, contig_khandle_t __user *arg)
 {
     struct contig_file *priv = file->private_data;
-    struct contig_desc *del, *desc, *next;
+    struct contig_desc *del, *desc;
     contig_khandle_t del_addr;
     bool found = false;
 
@@ -545,16 +688,21 @@ static long contig_free_ioctl(struct file *file, contig_khandle_t __user *arg)
     del = (struct contig_desc *)del_addr;
 
     /* is it a valid descriptor for this file? */
-    list_for_each_entry_safe(desc, next, &priv->desc_list, file_node)
+    mutex_lock(&contig_lock);
+    list_for_each_entry(desc, &priv->desc_list, file_node)
     {
         if (desc == del) {
-            list_del(&del->file_node);
+            __contig_disown(to_contig_buf(desc));
             found = true;
             break;
         }
     }
+    mutex_unlock(&contig_lock);
     if (!found) return -EFAULT;
-    contig_free(del);
+
+    /* Recycled now, unless the buffer is still mapped or in use by a device */
+    contig_desc_put(del);
+    flush_work(&contig_reap_work);
     return 0;
 }
 
@@ -579,41 +727,86 @@ static long contig_ioctl(struct file *file, unsigned int cm, unsigned long arg)
     return contig_do_ioctl(file, cm, (void __user *)arg);
 }
 
+/*
+ * Every VMA that maps a buffer owns a reference to it, stored in
+ * vm_private_data: the chunks cannot be recycled while userspace can still
+ * reach their PFNs, even after CONTIG_IOC_FREE. ->open() runs whenever the VMA
+ * is duplicated (fork, split, mremap), ->close() when a VMA goes away, after
+ * its PTEs have been zapped. Neither may sleep on contig_lock, and they do
+ * not: contig_desc_put() defers the recycling to the workqueue.
+ * The VMA holds its file, the file holds the module: no VMA outlives us.
+ */
+static void contig_vma_open(struct vm_area_struct *vma) { contig_desc_hold(vma->vm_private_data); }
+
+static void contig_vma_close(struct vm_area_struct *vma) { contig_desc_put(vma->vm_private_data); }
+
+static const struct vm_operations_struct contig_vm_ops = {
+    .open  = contig_vma_open,
+    .close = contig_vma_close,
+};
+
 static int contig_mmap(struct file *file, struct vm_area_struct *vma)
 {
-    int i, rc;
-    struct contig_desc *desc, *itr;
+    int i, rc = 0;
+    struct contig_desc *desc = NULL, *itr;
     struct contig_file *priv = file->private_data;
     long unsigned paddr      = PFN_PHYS(vma->vm_pgoff);
-    bool found               = false;
+    long unsigned addr       = vma->vm_start;
+    long unsigned left       = vma->vm_end - vma->vm_start;
 
+    /*
+     * The reference of the mapping. A descriptor on the list of the file has
+     * not been given up by its owner, so its reference count is not zero.
+     */
     mutex_lock(&contig_lock);
     list_for_each_entry(itr, &priv->desc_list, file_node)
     {
         if (itr->arr[0] == paddr) {
-            found = true;
-            desc  = itr;
+            desc = itr;
+            kref_get(&to_contig_buf(desc)->refs);
             break;
         }
     }
     mutex_unlock(&contig_lock);
 
-    if (!found) {
+    if (!desc) {
         pr_info("contig_alloc: descriptor for addres %08lX not found", paddr);
         return -EFAULT;
     }
 
-    vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
-
-    for (i = 0; i < desc->n; i++) {
-        /* pr_info("contig_mmap: paddr[%d] = %08lX\n", i, desc->arr[i]); */
-        rc = remap_pfn_range(vma, vma->vm_start + i * chunk_size, PHYS_PFN(desc->arr[i]),
-                             chunk_size, vma->vm_page_prot);
-
-        if (rc) return rc;
+    /* Never map beyond the buffer, nor beyond the VMA */
+    if (1 + (left - 1) / chunk_size > desc->n) {
+        rc = -EINVAL;
+        goto out;
     }
 
-    return 0;
+    vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+
+    for (i = 0; i < desc->n && left; i++) {
+        long unsigned len = min(left, chunk_size);
+
+        /* pr_info("contig_mmap: paddr[%d] = %08lX\n", i, desc->arr[i]); */
+        rc = remap_pfn_range(vma, addr, PHYS_PFN(desc->arr[i]), len, vma->vm_page_prot);
+        if (rc) break;
+        addr += len;
+        left -= len;
+    }
+
+    if (!rc) {
+        /* From now on ->close() drops the reference */
+        vma->vm_private_data = desc;
+        vma->vm_ops          = &contig_vm_ops;
+        return 0;
+    }
+
+    /*
+     * ->close() is not called for a VMA whose ->mmap() failed. Remove what was
+     * mapped before giving the reference up, so that no PTE outlives it.
+     */
+    if (addr > vma->vm_start) zap_vma_ptes(vma, vma->vm_start, addr - vma->vm_start);
+out:
+    contig_desc_put(desc);
+    return rc;
 }
 
 static int __init contig_create_file(void)
@@ -668,6 +861,14 @@ static int __init contig_init(void)
             mem_size[i] -= mem_size[i] % chunk_size;
         }
         if (!mem_size[i] || !chunk_size) return -EINVAL;
+#ifndef CONFIG_BIGPHYS_AREA
+        /* Chunks are mapped by PFN and handed to devices by physical address */
+        if ((mem_start[i] & ~PAGE_MASK) || mem_start[i] + mem_size[i] - 1 < mem_start[i]) {
+            pr_err(PFX "region %d (start 0x%lx, size 0x%lx) is misaligned or wraps\n", i,
+                   mem_start[i], mem_size[i]);
+            return -EINVAL;
+        }
+#endif
         if (chunk_size > mem_size[i]) {
             pr_err(PFX "chunk_size (0x%lx) > mem_size[%d] (0x%lx)\n", chunk_size, i, mem_size[i]);
             return -EINVAL;
@@ -693,6 +894,9 @@ static void contig_exit(void)
 {
     struct contig_desc *desc, *nxt;
 
+    flush_work(&contig_reap_work);
+
+    /* Device unregister drains every job before its module dependency is released. */
     list_for_each_entry_safe(desc, nxt, &desc_list, desc_node) { __contig_free(desc); }
     __contig_chunks_remove();
     contig_phys_free();

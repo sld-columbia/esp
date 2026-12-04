@@ -492,6 +492,7 @@ $(ESP_ROOT)/tech/$(TECHLIB)/acc/installed.log:
 	touch $@
 
 SOCKETGEN_DEPS  = $(ESP_ROOT)/tech/$(TECHLIB)/acc/installed.log
+SOCKETGEN_DEPS += $(wildcard $(ESP_ROOT)/tech/$(TECHLIB)/sccs/installed.log)
 SOCKETGEN_DEPS += $(ESP_ROOT)/tools/socketgen/socketgen.py
 SOCKETGEN_DEPS += $(wildcard $(ESP_ROOT)/tools/socketgen/templates/*.vhd)
 SOCKETGEN_DEPS += $(ESP_CFG_BUILD)/socmap.vhd $(ESP_CFG_BUILD)/esp_global.vhd $(ESP_CFG_BUILD)/esp_global_sv.sv
@@ -508,7 +509,7 @@ GT_VORTEX_CHECK = $(if $(GT_VORTEX_SELECTED),gt-vortex-submodule-check)
 ### ESP Wrappers ###
 socketgen: $(SOCKETGEN_DEPS) | $(GT_VORTEX_CHECK)
 	$(QUIET_MKDIR) $(RM) $@; mkdir -p $@
-	$(QUIET_RUN)ESP_THIRDPARTY_ACCELERATORS="$(THIRDPARTY_ACC)" GT_VORTEX_NUM_CORES=$(GT_VORTEX_NUM_CORES) GT_VORTEX_NUM_WARPS=$(GT_VORTEX_NUM_WARPS) GT_VORTEX_NUM_THREADS=$(GT_VORTEX_NUM_THREADS) GT_VORTEX_L2_ENABLED=$(GT_VORTEX_L2_ENABLED) GT_VORTEX_L3_ENABLED=$(GT_VORTEX_L3_ENABLED) $(ESP_ROOT)/tools/socketgen/socketgen.py $(ARCH_BITS) $(CPU_ARCH) $(CONFIG_CACHE_LINE_SIZE) $(CONFIG_DMA_NOC_WIDTH) $(ESP_ROOT)/tech/$(TECHLIB) $(ESP_ROOT)/accelerators/third-party $(ESP_ROOT)/tools/socketgen/templates ./socketgen
+	$(QUIET_RUN)ESP_TECH_TYPE="$(TECH_TYPE)" ESP_FPGA_CACHE_CONFIG="$(if $(filter fpga,$(TECH_TYPE)),$(ESP_CFG_BUILD)/esp_global.vhd)" ESP_THIRDPARTY_ACCELERATORS="$(THIRDPARTY_ACC)" GT_VORTEX_NUM_CORES=$(GT_VORTEX_NUM_CORES) GT_VORTEX_NUM_WARPS=$(GT_VORTEX_NUM_WARPS) GT_VORTEX_NUM_THREADS=$(GT_VORTEX_NUM_THREADS) GT_VORTEX_L2_ENABLED=$(GT_VORTEX_L2_ENABLED) GT_VORTEX_L3_ENABLED=$(GT_VORTEX_L3_ENABLED) $(ESP_ROOT)/tools/socketgen/socketgen.py $(ARCH_BITS) $(CPU_ARCH) $(CONFIG_CACHE_LINE_SIZE) $(CONFIG_DMA_NOC_WIDTH) $(ESP_ROOT)/tech/$(TECHLIB) $(ESP_ROOT)/accelerators/third-party $(ESP_ROOT)/tools/socketgen/templates ./socketgen $(CONFIG_PHYS_ADDR_BITS)
 	@touch $@
 
 socketgen-clean:

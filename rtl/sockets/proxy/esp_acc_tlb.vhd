@@ -78,6 +78,7 @@ entity esp_acc_tlb is
     wr_length            : in  std_logic_vector(31 downto 0);
     src_is_p2p           : in  std_ulogic;
     dst_is_p2p           : in  std_ulogic;
+    translation_fault    : out std_ulogic;
     dma_tran_start       : out std_ulogic;
     dma_tran_header_sent : in  std_ulogic;
     dma_tran_done        : in  std_ulogic;
@@ -100,6 +101,7 @@ architecture tlb of esp_acc_tlb is
 
   -- Page table
   -- Dependent on configuration registers only
+  signal bad_range : std_ulogic;
   signal chunk_shift : std_logic_vector(4 downto 0);
   -- TLB FSM control signals
   signal pt_fsm_sample_0 : std_ulogic;
@@ -122,13 +124,14 @@ architecture tlb of esp_acc_tlb is
   -- TLB FSM stage 3
   signal dma_base_address : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
   signal dma_address_in : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+  signal chunk_length   : std_logic_vector(31 downto 0);
   signal dma_length_in  : std_logic_vector(31 downto 0);
   -- TLB FSM stage 4 (back to 0 if dma_length = remaining_length else back to 1)
   -- ** remain in stage 4 until DMA transfer completes **
   signal vaddress_update_in : std_logic_vector(31 downto 0);
   signal remaining_length_update_in : std_logic_vector(31 downto 0);
 
-  type tlb_fsm_type is (tlb_init, tlb_s0, tlb_s1, tlb_s2, tlb_s3, tlb_s4, tlb_s4bis, tlb_s5);
+  type tlb_fsm_type is (tlb_init, tlb_s0, tlb_s1, tlb_s2, tlb_s3, tlb_s4, tlb_s4bis, tlb_s5, tlb_fault);
   signal tlb_fsm_current, tlb_fsm_next : tlb_fsm_type;
 
   -- TLB
@@ -168,6 +171,7 @@ begin  -- tlb
     dma_length_int  <= (rd_length(29 downto 0) & "00")
                    when rd_request = '1' else
                    (wr_length(29 downto 0) & "00");
+    translation_fault <= '0';
     dma_tran_start <= '1';
     pending_dma_read <= rd_request;
     pending_dma_write <= wr_request and (not rd_request);
@@ -197,7 +201,8 @@ begin  -- tlb
   -- Stage 2 input
   dma_length_fallback_in <= chunk_size - dma_offset;
   dma_end_address_in <= dma_offset + remaining_length;
-  dma_split_in <= '0' when dma_end_address_in <= chunk_size else '1';
+  dma_split_in <= '1' when (GLOB_PHYS_ADDR_BITS > 32 and unsigned(remaining_length) > unsigned(dma_length_fallback_in)) or
+                           (GLOB_PHYS_ADDR_BITS = 32 and dma_end_address_in > chunk_size) else '0';
   -- Stage 3 input
   dma_base_address <= tlb_dataout;
 
@@ -209,15 +214,51 @@ begin  -- tlb
     dma_address_in <= dma_base_address + extended_offset;
   end process large_phys_addr;
 
-  dma_length_in <= remaining_length when (dma_split = '0') or (is_p2p = '1') else dma_length_fallback;
+  chunk_length <= remaining_length when (dma_split = '0') or (is_p2p = '1') else dma_length_fallback;
+  limit_segment: process(chunk_length, is_p2p, dma_offset, dma_base_address)
+    variable first : unsigned(GLOB_PHYS_ADDR_BITS downto 0);
+  begin
+    dma_length_in <= chunk_length;
+    if GLOB_PHYS_ADDR_BITS > 32 and is_p2p = '0' then
+      first := resize(unsigned(dma_base_address), first'length) + unsigned(dma_offset);
+      dma_length_in <= std_logic_vector(dram_segment_bytes(first, unsigned(chunk_length)));
+    end if;
+  end process;
   -- Stage 4 input
   remaining_length_update_in <= remaining_length - dma_length_int;
   vaddress_update_in <= vaddress + dma_length_int;
 
+  -- Byte offsets and lengths at the accelerator remain 32 bits. Check the
+  -- wide intermediate before either conversion can wrap into a valid buffer.
+  range_check: process(rd_index, rd_length, wr_index, wr_length, bankreg, rd_request)
+    variable idx, words, off : unsigned(31 downto 0);
+    variable first, bytes, last : unsigned(33 + DMA_OFFSET_BITS downto 0);
+  begin
+    idx := unsigned(wr_index);
+    words := unsigned(wr_length);
+    off := unsigned(bankreg(DST_OFFSET_REG));
+    if rd_request = '1' then
+      idx := unsigned(rd_index);
+      words := unsigned(rd_length);
+      off := unsigned(bankreg(SRC_OFFSET_REG));
+    end if;
+    first := shift_left(resize(idx, first'length), DMA_OFFSET_BITS) + off;
+    bytes := shift_left(resize(words, bytes'length), DMA_OFFSET_BITS);
+    last := first + bytes - 1;
+    bad_range <= '0';
+    if words = 0 or shift_right(bytes, 32) /= 0 or shift_right(last, 32) /= 0 or
+       off(DMA_OFFSET_BITS - 1 downto 0) /= 0 then
+      bad_range <= '1';
+    end if;
+  end process;
+
   tlb_fsm_proc: process(tlb_fsm_current, rd_request, wr_request, tlb_empty_int,
                         dma_tran_done, dma_tran_header_sent, remaining_length,
-                        src_is_p2p, dst_is_p2p, is_p2p)
+                        src_is_p2p, dst_is_p2p, is_p2p, bad_range, chunk_index, bankreg,
+                        dma_base_address, dma_offset, dma_length_in)
+    variable last : unsigned(GLOB_PHYS_ADDR_BITS downto 0);
   begin  -- process tlb_fsm_proc
+    translation_fault <= '0';
     pt_fsm_sample_0 <= '0';
     pt_fsm_sample_1 <= '0';
     pt_fsm_sample_2 <= '0';
@@ -286,9 +327,24 @@ begin  -- tlb
             tlb_fsm_next <= tlb_s1;
           end if;
         end if;
+      when tlb_fault =>
+        -- A packet may still be completing. Hold this fault until the socket
+        -- acknowledges it by invalidating the TLB in report_fault.
+        translation_fault <= '1';
       when others =>
         tlb_fsm_next <= tlb_init;
     end case;
+    if GLOB_PHYS_ADDR_BITS > 32 then
+      last := resize(unsigned(dma_base_address), last'length) + unsigned(dma_offset) + unsigned(dma_length_in) - 1;
+      if (tlb_fsm_current = tlb_s0 and bad_range = '1' and
+          ((rd_request = '1' and src_is_p2p = '0') or (rd_request = '0' and wr_request = '1' and dst_is_p2p = '0'))) or
+         (tlb_fsm_current = tlb_s2 and is_p2p = '0' and unsigned(chunk_index) >= unsigned(bankreg(PT_NCHUNK_REG))) or
+         (tlb_fsm_current = tlb_s3 and is_p2p = '0' and (last(last'high) = '1' or unsigned(dma_length_in) = 0)) then
+        translation_fault <= '1';
+        tlb_read <= '0';
+        tlb_fsm_next <= tlb_fault;
+      end if;
+    end if;
   end process tlb_fsm_proc;
 
   address_resolve_pipeline: process (clk, rst)
@@ -326,6 +382,10 @@ begin  -- tlb
         pending_dma_write <= '0';
       end if;
 
+      if GLOB_PHYS_ADDR_BITS > 32 and tlb_empty_int = '1' then
+        pending_dma_read <= '0';
+        pending_dma_write <= '0';
+      end if;
       if pt_fsm_sample_0 = '1' then
         is_p2p <= is_p2p_in;
         chunk_size <= chunk_size_in;

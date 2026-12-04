@@ -716,6 +716,8 @@ begin
       tag(i)(CTAG_LOCKPOS) := wlock;
     end loop;
 
+    if r.istate = idle then icrami.fill_idle <= '1';
+    else icrami.fill_idle <= '0'; end if;
     icrami.tag <= tag;
     icrami.tenable   <= enable;
     icrami.twrite    <= ctwrite;
