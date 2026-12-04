@@ -190,6 +190,8 @@ int probe(struct esp_device **espdevs, unsigned vendor, unsigned devid, const ch
             (*espdevs)[ndev - 1].number = number;
             (*espdevs)[ndev - 1].irq    = irq;
             (*espdevs)[ndev - 1].addr   = addr;
+            (*espdevs)[ndev - 1].dma_address_bits = 0;
+            (*espdevs)[ndev - 1].sg_entry_bytes   = 0;
             printf("[probe]  %s.%u registered\n", name, (*espdevs)[ndev - 1].number);
             printf("		 Address   : 0x%08x\n", (unsigned)(*espdevs)[ndev - 1].addr);
             printf("		 Interrupt : %u\n", (*espdevs)[ndev - 1].irq);
@@ -203,7 +205,14 @@ int probe(struct esp_device **espdevs, unsigned vendor, unsigned devid, const ch
 static unsigned ndev = 0;
 static const char *probe_target_name = NULL;
 
-static void esp_open(const struct fdt_scan_node *node, void *extra) {}
+static void esp_open(const struct fdt_scan_node *node, void *extra)
+{
+    struct esp_device **espdevs = (struct esp_device **)extra;
+
+    // DMA capabilities are per node: do not inherit them from a previous node
+    (*espdevs)[ndev].dma_address_bits = 0;
+    (*espdevs)[ndev].sg_entry_bytes   = 0;
+}
 
 static void esp_prop(const struct fdt_scan_prop *prop, void *extra)
 {
@@ -222,6 +231,15 @@ static void esp_prop(const struct fdt_scan_prop *prop, void *extra)
     else if (!strcmp(prop->name, "interrupts"))
         (*espdevs)[ndev].irq =
             fdt_get_value(prop, 0); // TODO sending proper index instead of always 0
+    else if (!strcmp(prop->name, ESP_DMA_PROP_ADDRESS_BITS) ||
+             !strcmp(prop->name, ESP_DMA_PROP_SG_ENTRY_BYTES)) {
+        /* Zero means absent. Any malformed property must fail PA48 discovery. */
+        unsigned value  = prop->len == sizeof(uint32_t) ? fdt_get_value(prop, 0) : 0;
+        unsigned *field = !strcmp(prop->name, ESP_DMA_PROP_ADDRESS_BITS) ?
+            &(*espdevs)[ndev].dma_address_bits :
+            &(*espdevs)[ndev].sg_entry_bytes;
+        *field          = value && !*field ? value : ~0U;
+    }
 }
 
 static void esp_done(const struct fdt_scan_node *node, void *extra)
@@ -233,6 +251,9 @@ static void esp_done(const struct fdt_scan_node *node, void *extra)
         printf("[probe] %s.%d registered\n", name, ndev);
         printf("		Address   : 0x%08x\n", (unsigned)(*espdevs)[ndev].addr);
         printf("		Interrupt : %d\n", (*espdevs)[ndev].irq);
+        if ((*espdevs)[ndev].dma_address_bits || (*espdevs)[ndev].sg_entry_bytes)
+            printf("		DMA       : %u address bits, %u-byte entries\n",
+                   (*espdevs)[ndev].dma_address_bits, (*espdevs)[ndev].sg_entry_bytes);
         ndev++;
 
         // Initialize new entry (may not be discovered!)
@@ -293,6 +314,55 @@ void iowrite32(struct esp_device *dev, unsigned offset, unsigned payload)
     const long unsigned addr = dev->addr + offset;
     volatile unsigned *reg   = (unsigned *)addr;
     *reg                     = payload;
+}
+
+/* True if [addr, addr + size) is not empty, does not wrap and fits in bits address bits */
+static int esp_dma_range_ok(unsigned long long addr, unsigned long long size, unsigned bits)
+{
+    const unsigned long long last = addr + size - 1;
+
+    if (!size || last < addr) return 0;
+    return !(last >> bits);
+}
+
+int esp_set_ptable(struct esp_device *dev, void *ptable, unsigned nchunk, unsigned chunk_shift)
+{
+    const unsigned long long pt_addr = (uintptr_t)ptable;
+    const unsigned char *entries     = ptable;
+    unsigned bits                    = ESP_DMA_BITS_LEGACY;
+    unsigned i;
+
+    if (dev->dma_address_bits || dev->sg_entry_bytes) {
+        /* PA48 engine: little-endian 64-bit entries, i.e. RV64 pointers */
+        if (dev->dma_address_bits != ESP_DMA_BITS_PA48 ||
+            dev->sg_entry_bytes != ESP_SG_ENTRY_BYTES_PA48 ||
+            sizeof(uintptr_t) != ESP_SG_ENTRY_BYTES_PA48 || chunk_shift < 3 || chunk_shift > 31 ||
+            (pt_addr & 7))
+            return -1;
+        bits = ESP_DMA_BITS_PA48;
+    }
+
+    if (!ptable || (pt_addr & (sizeof(uintptr_t) - 1)) || !nchunk || chunk_shift >= bits) return -1;
+
+    if (!esp_dma_range_ok(pt_addr, (unsigned long long)nchunk * sizeof(uintptr_t), bits)) return -1;
+
+    for (i = 0; i < nchunk; i++) {
+        uintptr_t addr;
+        memcpy(&addr, entries + i * sizeof(addr), sizeof(addr));
+        if (bits == ESP_DMA_BITS_PA48 && (addr & 7)) return -1;
+        if (!esp_dma_range_ok(addr, 1ULL << chunk_shift, bits)) return -1;
+    }
+#ifdef __riscv
+    /* Publish the descriptor contents before either MMIO address register. */
+    __asm__ volatile("fence w,o" ::: "memory");
+#endif
+
+    /* PA48 engines stage the MSBs; writing the LSBs commits the address */
+    if (bits == ESP_DMA_BITS_PA48)
+        iowrite32(dev, PT_ADDRESS_EXTENDED_REG, (unsigned)(pt_addr >> 32));
+    iowrite32(dev, PT_ADDRESS_REG, (unsigned)pt_addr);
+
+    return 0;
 }
 
 void esp_p2p_init(struct esp_device *dev, struct esp_device *srcs, unsigned nsrcs)

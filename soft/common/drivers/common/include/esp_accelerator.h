@@ -43,8 +43,22 @@
     /* bank(6)        : PT_NCHUNK_MAX (maximum number of chunks supported) - Read only */
     #define PT_NCHUNK_MAX_REG 0x18
 
-    /* bank(7)        : PT_ADDRESS_EXTENDED (page table bus address MSBs) */
+    /* bank(7)        : PT_ADDRESS_EXTENDED (page table bus address MSBs)
+     *                  PA48 engines only: the value written here is staged and
+     *                  takes effect when PT_ADDRESS (bank(3)) is written. */
     #define PT_ADDRESS_EXTENDED_REG 0x1c
+
+    /*
+     * DMA addressing capabilities. Legacy engines take a 32-bit page table
+     * address and 32-bit chunk addresses. PA48 engines advertise
+     * "sld,dma-address-bits" = 48 and "sld,sg-entry-bytes" = 8 in the device
+     * tree; their page table holds little-endian unsigned 64-bit DMA addresses.
+     */
+    #define ESP_DMA_PROP_ADDRESS_BITS   "sld,dma-address-bits"
+    #define ESP_DMA_PROP_SG_ENTRY_BYTES "sld,sg-entry-bytes"
+    #define ESP_DMA_BITS_LEGACY         32
+    #define ESP_DMA_BITS_PA48           48
+    #define ESP_SG_ENTRY_BYTES_PA48     8
 
     /* bank(8)        : Type of coherence (None, LLC, Full) - Read only */
     #define COHERENCE_REG 0x20

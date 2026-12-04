@@ -101,6 +101,7 @@ struct contig_alloc_req {
 #ifdef __KERNEL__
 
     #include <linux/list.h>
+    #include <linux/types.h>
 
 struct contig_desc {
     unsigned long *arr;
@@ -116,6 +117,17 @@ extern struct contig_desc *contig_alloc(const struct contig_alloc_params *params
                                         unsigned long size);
 extern void contig_free(struct contig_desc *desc);
 extern struct contig_desc *contig_khandle_to_desc(contig_khandle_t khandle);
+
+/*
+ * Reference-counted access to a buffer. The chunks and the table of the
+ * descriptor stay valid from contig_desc_get() (or contig_desc_hold(), which
+ * duplicates a reference the caller already owns) to the matching
+ * contig_desc_put(), whatever userspace does with the buffer meanwhile.
+ * contig_desc_hold() and contig_desc_put() may be called in any context.
+ */
+extern struct contig_desc *contig_desc_get(contig_khandle_t khandle, u64 *id);
+extern void contig_desc_hold(struct contig_desc *desc);
+extern void contig_desc_put(struct contig_desc *desc);
 
 extern unsigned long contig_chunk_size_log;
 
