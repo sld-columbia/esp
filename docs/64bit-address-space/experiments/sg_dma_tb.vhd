@@ -500,26 +500,6 @@ begin
       req(std_logic_vector(unsigned(LOW_CHUNK)+4088)); reply(PREAMBLE_HEADER,(others=>'0')); reply(PREAMBLE_TAIL,x"0102030405060708",true);
       req(HIGH_CHUNK); reply(PREAMBLE_HEADER,(others=>'0')); reply(PREAMBLE_TAIL,x"1122334455667788",true);
       tick; complete_job;
-      -- A page-table fetch and then a data transfer cross adjacent synthetic
-      -- regions at 4 GiB with the second segment routed to the other home.
-      if CFG_NMEM_TILE=2 and dram_region_index(x"00000000fffffff8",x"00000000ffffffff") >= 0 then
-        set_pt(x"00000000fffffff8",2); start;
-        req(x"00000000fffffff8"); reply(PREAMBLE_HEADER,(others=>'0')); reply(PREAMBLE_TAIL,x"00000000fffffff8");
-        req(x"0000000100000000",1,1); reply(PREAMBLE_HEADER,(others=>'0')); reply(PREAMBLE_TAIL,LOW_CHUNK);
-        wait until rising_edge(clk) and conf='1'; tick;
-        request_read(x"00000000",x"00000002");
-        req(x"00000000fffffff8"); reply(PREAMBLE_HEADER,(others=>'0')); reply(PREAMBLE_TAIL,x"1122334455667788",true);
-        req(x"0000000100000000",1,1); reply(PREAMBLE_HEADER,(others=>'0')); reply(PREAMBLE_TAIL,x"aabbccddeeff0000",true);
-        tick; complete_job;
-        set_pt(x"00000000fffffff8",1); start; req(x"00000000fffffff8");
-        reply(PREAMBLE_HEADER,(others=>'0')); reply(PREAMBLE_TAIL,x"00000000fffffff8");
-        wait until rising_edge(clk) and conf='1'; tick;
-        length_words<=x"00000002"; index_words<=(others=>'0'); wr<='1';
-        wait until rising_edge(clk) and grant_wr='1'; tick; wr<='0';
-        write_one(x"00000000fffffff8"); write_one(x"0000000100000000",1);
-        tick; complete_job(0);
-        report "PASS adjacent 4 GiB PT and data transfers across two memory homes" severity note;
-      end if;
       configure(pt,chunk); request_read(x"00000000",x"00000001"); req(chunk);
       reply(PREAMBLE_HEADER,(others=>'0')); reply(PREAMBLE_TAIL,x"deadbeefcafefeed",true);
       tick; complete_job;
@@ -538,6 +518,45 @@ begin
       report "PASS register and accelerator-directed P2P reads and writes outside local page table" severity note;
     end if;
     if GLOB_PHYS_ADDR_BITS=48 then
+      -- A page-table fetch and then a data transfer cross adjacent synthetic
+      -- regions at 4 GiB with the second segment routed to the other home.
+      if CFG_NMEM_TILE=2 and dram_region_index(x"00000000fffffff8",x"00000000ffffffff") >= 0 then
+        set_pt(x"00000000fffffff8",2); start;
+        req(x"00000000fffffff8"); reply(PREAMBLE_HEADER,(others=>'0')); reply(PREAMBLE_TAIL,x"00000000fffffff8");
+        req(x"0000000100000000",1,1); reply(PREAMBLE_HEADER,(others=>'0')); reply(PREAMBLE_TAIL,LOW_CHUNK);
+        wait until rising_edge(clk) and conf='1'; tick;
+        request_read(x"00000000",x"00000002");
+        req(x"00000000fffffff8"); reply(PREAMBLE_HEADER,(others=>'0')); reply(PREAMBLE_TAIL,x"1122334455667788",true);
+        req(x"0000000100000000",1,1); reply(PREAMBLE_HEADER,(others=>'0')); reply(PREAMBLE_TAIL,x"aabbccddeeff0000",true);
+        tick; complete_job;
+        set_pt(x"00000000fffffff8",1); start; req(x"00000000fffffff8");
+        reply(PREAMBLE_HEADER,(others=>'0')); reply(PREAMBLE_TAIL,x"00000000fffffff8");
+        wait until rising_edge(clk) and conf='1'; tick;
+        length_words<=x"00000002"; index_words<=(others=>'0'); wr<='1';
+        wait until rising_edge(clk) and grant_wr='1'; tick; wr<='0';
+        write_one(x"00000000fffffff8"); write_one(x"0000000100000000",1);
+        tick;
+        if MODE=3 then
+          irq_before := irqs;
+          flush_done <= '0';
+          done <= '1'; tick; done <= '0';
+          wait until rising_edge(clk) and flush='1'; tick;
+          for i in 1 to 4 loop
+            assert bank(STATUS_REG)=x"00000001" and irqs=irq_before
+              report "FULL crossing retired before the private cache flush" severity failure;
+            tick;
+          end loop;
+          flush_done <= '1';
+          for i in 1 to 8 loop tick; end loop;
+          assert bank(STATUS_REG)=x"00000002" and irqs=irq_before+1
+            report "FULL crossing did not retire on private cache completion" severity failure;
+          ack;
+          report "PASS adjacent 4 GiB PT and data segments at the private L2 interface" severity note;
+        else
+          complete_job(0);
+          report "PASS adjacent 4 GiB PT and data transfers across two memory homes" severity note;
+        end if;
+      end if;
       if MODE/=0 then
         before:=sent; set_pt(x"000000007f000000"); start; fault(before);
         set_pt(pt); start; req(pt); before:=sent;

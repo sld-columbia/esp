@@ -262,7 +262,7 @@ module proxy_burst_tb #(parameter WIDTH=32, parameter MULTI=0);
   task automatic exercise(input int offset, input int count);
     flit_t f;
     word_t bus_data;
-    int slot;
+    int slot, write_start, read_start;
     partial_mode = 0;
     write_size = 3;
     expected_strobe = 8'hff;
@@ -279,6 +279,7 @@ module proxy_burst_tb #(parameter WIDTH=32, parameter MULTI=0);
       for (int b=0; b<8; b++) if (expected_strobe[b]) expected_mem[slot][8*b+:8] = bus_data[8*b+:8];
     end
     f='0; f[DMA_NOC_WIDTH+:2]=PREAMBLE_HEADER; f[MSG_MSB-:5]=DMA_FROM_DEV;
+    write_start = cycle;
     send(f); send({PREAMBLE_BODY, DMA_NOC_WIDTH'(write_base)});
     send({PREAMBLE_BODY, DMA_NOC_WIDTH'(count)});
     for (int i=0; i<count; i+=LANES) begin
@@ -289,7 +290,10 @@ module proxy_burst_tb #(parameter WIDTH=32, parameter MULTI=0);
     end
     wait (write_seen == count && aw_left == 0 && responses_b == naws);
     @(negedge clk);
+    read_start = cycle;
     read_back(count);
+    $display("DMA fixture cycles PA%0d multi=%0d bytes=%0d offset=%h write=%0d read=%0d",
+             WIDTH, MULTI, 8*count, offset, read_start-write_start, cycle-read_start);
   endtask
 
   task automatic read_back(input int count);

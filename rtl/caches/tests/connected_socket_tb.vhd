@@ -13,6 +13,7 @@ use work.esp_acc_regmap.all;
 use work.cache_link_pkg.all;
 entity connected_socket_tb is end;
 architecture sim of connected_socket_tb is
+  constant CLOCK_PERIOD : time := 10 ns;
   subtype word is std_logic_vector(63 downto 0);
   subtype pa is std_logic_vector(GLOB_PHYS_ADDR_BITS-1 downto 0);
   constant Z : local_yx := (others=>'0');
@@ -82,7 +83,7 @@ architecture sim of connected_socket_tb is
     return bytes;
   end;
 begin
-  clk <= not clk after 5 ns;
+  clk <= not clk after CLOCK_PERIOD/2;
   assert GLOB_CPU_AXI=1 and CFG_LLC_ENABLE=1 and CFG_CACHE_DMA_FENCE=1 and CFG_NMEM_TILE=1 and
     GLOB_CPU_RISCV=1 and ARCH_BITS=64 and COH_NOC_WIDTH=64 and DMA_NOC_WIDTH=64
     report "requires generated single-home RV64 FPGA native MESI" severity failure;
@@ -210,6 +211,7 @@ begin
     end if;
   end process;
   stimulus: process
+    variable granted_at : time;
     procedure tick is begin wait until falling_edge(clk); end;
     procedure write_reg(i : natural; value : std_logic_vector(31 downto 0)) is
     begin
@@ -260,6 +262,7 @@ begin
       loop wait until rising_edge(clk); exit when config_done='1'; end loop;
       stage<=3; tick; wr<='1';
       loop wait until rising_edge(clk); exit when grant_wr='1'; end loop;
+      granted_at := now;
       tick; wr<='0'; data_valid<='1';
       loop wait until rising_edge(clk); exit when data_ready='1'; end loop;
       tick; data_valid<='0'; acc_done<='1'; tick; acc_done<='0'; stage<=4;
@@ -275,8 +278,12 @@ begin
         read_status(x"00000001"); cr.ac.ready<='1'; tick; cr.ac.ready<='0';
       end loop;
       stage<=5;
-      loop wait until rising_edge(clk); exit when irqs>0; end loop; tick;
+      loop wait until rising_edge(clk); exit when irqs>0; end loop;
       assert irqs=1 and bank(STATUS_REG)=x"00000002" report "bad terminal status/IRQ" severity failure;
+      report "DMA fixture cycles PA" & integer'image(GLOB_PHYS_ADDR_BITS) &
+        " mode=" & integer'image(testmode) & " write-grant-to-observed-IRQ=" &
+        integer'image((now-granted_at)/CLOCK_PERIOD) severity note;
+      tick;
       read_status(x"00000002");
       if testmode=3 then assert flush_starts=1 and flushes=1 and fences=0 report "missing native accelerator L2 flush" severity failure;
       else assert fences=1 report "missing native LLC DMA fence" severity failure; end if;
