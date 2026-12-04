@@ -97,7 +97,8 @@ entity leon3x is
     npasi      :     integer range 0 to 1     := 0;
     pwrpsr     :     integer range 0 to 1     := 0;
     rex        :     integer                  := 0;
-    altwin     :     integer range 0 to 1     := 0
+    altwin     :     integer range 0 to 1     := 0;
+    l1_retirement : integer range 0 to 1 := 0
     );
   port (
     clk        : in  std_ulogic;                     -- free-running clock
@@ -117,7 +118,9 @@ entity leon3x is
     fpui       : out grfpu_in_type;
     fpuo       : in  grfpu_out_type;
     dflush     : out std_ulogic;                     -- data-cache flush
-    clken      : in  std_ulogic
+    clken      : in  std_ulogic;
+    snoop_req : in ace_req_type := ace_req_none;
+    snoop_rsp : out ace_resp_type
     );
 
 
@@ -150,7 +153,7 @@ signal holdn : std_logic;
 signal rfi   : iregfile_in_type;
 signal rfo   : iregfile_out_type;
 signal crami : cram_in_type;
-signal cramo : cram_out_type;
+signal cramo, physical_cramo : cram_out_type;
 signal tbi   : tracebuf_in_type;
 signal tbo   : tracebuf_out_type;
 signal tbi_2p : tracebuf_2p_in_type;
@@ -202,8 +205,48 @@ begin
                     drepl, dsets,  dlinesize, dsetsize, dsetlock, dsnoop, ilram,
                     ilramsize, dlram, dlramsize, mmuen, scantest
                     )
-       port map (gclk2, crami, cramo, clk2, ahbi.testin
+       port map (gclk2, crami, physical_cramo, clk2, ahbi.testin
                  );
+
+     legacy_l1: if l1_retirement = 0 generate
+       cramo <= physical_cramo;
+       snoop_rsp <= ace_resp_none;
+     end generate;
+
+     coherent_l1: if l1_retirement /= 0 generate
+       signal iq, itag_enable : std_logic_vector(0 to isets-1);
+       signal dq : std_logic_vector(0 to dsets-1);
+     begin
+       itag_enable <= (others => crami.icramin.tenable);
+       i_live: if icen /= 0 generate
+         iv: entity work.leon3_snoop_validity generic map (isets, isetsize, ilinesize)
+           port map (gclk2, rst, snoop_req.ac.valid, snoop_req.ac.addr(31 downto 0),
+                     crami.icramin.fill_idle, crami.icramin.address, itag_enable,
+                     crami.icramin.twrite(0 to isets-1), iq);
+       end generate;
+       i_absent: if icen = 0 generate iq <= (others => '1'); end generate;
+       d_live: if dcen /= 0 generate
+         dv: entity work.leon3_snoop_validity generic map (dsets, dsetsize, dlinesize)
+           port map (gclk2, rst, snoop_req.ac.valid, snoop_req.ac.addr(31 downto 0),
+                     crami.dcramin.fill_idle, crami.dcramin.address, crami.dcramin.tenable(0 to dsets-1),
+                     crami.dcramin.twrite(0 to dsets-1), dq);
+       end generate;
+       d_absent: if dcen = 0 generate dq <= (others => '1'); end generate;
+       process(physical_cramo, iq, dq)
+         variable visible : cram_out_type;
+       begin
+         visible := physical_cramo;
+         for i in iq'range loop
+           if iq(i) = '0' then visible.icramo.tag(i)(ilinesize-1 downto 0) := (others => '0'); end if;
+         end loop;
+         for i in dq'range loop
+           if dq(i) = '0' then visible.dcramo.tag(i)(dlinesize-1 downto 0) := (others => '0'); end if;
+         end loop;
+         cramo <= visible;
+       end process;
+       -- Both qualifier banks commit their clears on the AC handshake edge.
+       snoop_rsp.ac.ready <= snoop_req.ac.valid;
+     end generate;
 
      -- instruction trace buffer memory
      tbmem_gen : if (tbuf /= 0) generate

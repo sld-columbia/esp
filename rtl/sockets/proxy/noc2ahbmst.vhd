@@ -81,6 +81,12 @@ architecture rtl of noc2ahbmst is
 
   constant this_noc_flit_pad : std_logic_vector(MAX_NOC_FLIT_SIZE - this_coh_flit_size downto 0) := (others => '0');
 
+  -- Payload widths (flit minus preamble). Address flits are converted with an
+  -- explicit unsigned resize bounded by these widths: this_coh_flit_size can be
+  -- as small as MISC_NOC_FLIT_SIZE, i.e. narrower than GLOB_PHYS_ADDR_BITS.
+  constant COH_PAYLOAD_WIDTH : integer := this_coh_flit_size - PREAMBLE_WIDTH;
+  constant DMA_PAYLOAD_WIDTH : integer := DMA_NOC_FLIT_SIZE - PREAMBLE_WIDTH;
+
   function target_word_hsize
     return std_logic_vector is
   begin
@@ -176,6 +182,10 @@ architecture rtl of noc2ahbmst is
     coh_noc_data : std_logic_vector(this_coh_flit_size - 1 downto 0);
     dma_noc_data : dma_noc_flit_type;
     is_dma  : std_ulogic;
+    -- The AHB address and response phases can belong to different transfers.
+    dma_writer, address_granted, dma_data_phase : std_ulogic;
+    writer : natural range 0 to CFG_TILES_NUM - 1;
+    write_errors : std_logic_vector(0 to CFG_TILES_NUM - 1);
   end record;
 
   constant reg_none : reg_type := (
@@ -202,7 +212,9 @@ architecture rtl of noc2ahbmst is
     word_cnt => 0,
     coh_noc_data => (others => '0'),
     dma_noc_data => (others => '0'),
-    is_dma => '0'
+    is_dma => '0',
+    dma_writer => '0', address_granted => '0', dma_data_phase => '0',
+    writer => 0, write_errors => (others => '0')
   );
 
   signal r, rin : reg_type;
@@ -340,12 +352,22 @@ begin  -- rtl
     variable preamble, dma_preamble : noc_preamble_type;
     variable hwdata_be : std_logic_vector(ARCH_BITS - 1 downto 0);
     variable word_rem               : integer;
+    variable src_x, src_y : local_yx;
+    variable origin : natural;
   begin  -- process ahb_roundtrip
     -- Default ahbmo assignment
     v       := r;
     v.grant := ahbmi.hgrant(hindex);
     v.ready := ahbmi.hready;
     v.resp  := ahbmi.hresp;
+
+    if CFG_CACHE_DMA_FENCE /= 0 and ahbmi.hready = '1' then
+      if r.dma_data_phase = '1' and ahbmi.hresp /= HRESP_OKAY then
+        v.write_errors(r.writer) := '1';
+      end if;
+      v.dma_data_phase := r.address_granted and r.htrans(1) and r.hwrite and r.dma_writer;
+      v.address_granted := ahbmi.hgrant(hindex);
+    end if;
 
     reserved     := (others => '0');
     preamble     := get_preamble(this_coh_flit_size, this_noc_flit_pad & narrow_coherence_req_data_out);
@@ -371,6 +393,7 @@ begin  -- rtl
         v.dma_noc_data := (others => '0');
         if narrow_coherence_req_empty = '0' then
           narrow_coherence_req_rdreq <= '1';
+          v.dma_writer := '0';
           -- Sample request info
           v.msg               := get_msg_type(this_coh_flit_size, this_noc_flit_pad & narrow_coherence_req_data_out);
           reserved            := get_reserved_field(this_coh_flit_size, this_noc_flit_pad & narrow_coherence_req_data_out);
@@ -391,12 +414,41 @@ begin  -- rtl
           v.hprot           := reserved(3 downto 0);
           sample_dma_header <= '1';
           v.state           := dma_receive_address;
+          if CFG_CACHE_DMA_FENCE /= 0 then
+            src_x := get_origin_x(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out);
+            src_y := get_origin_y(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out);
+            v.dma_writer := '0';
+            if v.msg = DMA_FENCE_REQ and dma_preamble = PREAMBLE_1FLIT then
+              -- An orphan marker has no address or payload to consume.
+              v.state := receive_header;
+              sample_dma_header <= '0';
+            end if;
+            if unsigned(src_x) < CFG_XLEN and unsigned(src_y) < CFG_YLEN then
+              origin := to_integer(unsigned(src_y))*CFG_XLEN + to_integer(unsigned(src_x));
+              v.writer := origin;
+              if v.msg = DMA_FROM_DEV or v.msg = REQ_DMA_WRITE then
+                v.dma_writer := '1';
+              end if;
+              if v.msg = DMA_FENCE_REQ and dma_preamble = PREAMBLE_1FLIT then
+                -- receive_header is entered only after the last AHB data
+                -- phase completes. Retire the marker on the reply handshake.
+                dma_rcv_rdreq <= not dma_snd_full;
+                dma_snd_wrreq <= not dma_snd_full;
+                reserved := (others => '0');
+                reserved(0) := v.write_errors(origin);
+                dma_snd_data_in <= create_header(DMA_NOC_FLIT_SIZE, local_y, local_x,
+                                                 src_y, src_x, DMA_FENCE_ACK, reserved);
+                dma_snd_data_in(DMA_NOC_FLIT_SIZE-1 downto DMA_NOC_FLIT_SIZE-PREAMBLE_WIDTH) <= PREAMBLE_1FLIT;
+                if dma_snd_full = '0' then v.write_errors(origin) := '0'; end if;
+              end if;
+            end if;
+          end if;
         end if;
 
       when receive_address =>
         if narrow_coherence_req_empty = '0' then
           narrow_coherence_req_rdreq <= '1';
-          v.addr              := narrow_coherence_req_data_out(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+          v.addr              := noc_payload_to_addr(narrow_coherence_req_data_out(COH_PAYLOAD_WIDTH - 1 downto 0));
           if (r.msg = REQ_GETS_W or r.msg = REQ_GETS_HW or r.msg = REQ_GETS_B or r.msg = AHB_RD)
             or ((r.msg = REQ_GETM_W) and (l2_cache_en /= 0)) then
             if axitran = 0 then
@@ -454,7 +506,7 @@ begin  -- rtl
       when dma_receive_address =>
         if dma_rcv_empty = '0' then
           dma_rcv_rdreq <= '1';
-          v.addr        := dma_rcv_data_out(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+          v.addr        := noc_payload_to_addr(dma_rcv_data_out(DMA_PAYLOAD_WIDTH - 1 downto 0));
           if r.msg = DMA_TO_DEV or r.msg = REQ_DMA_READ then
             v.state := dma_receive_rdlength;
           elsif r.msg = DMA_FROM_DEV then
@@ -610,7 +662,9 @@ begin  -- rtl
       when send_put_ack_address =>
         if (narrow_coherence_rsp_snd_full = '0') then
           narrow_coherence_rsp_snd_data_in(this_coh_flit_size - 1 downto this_coh_flit_size - PREAMBLE_WIDTH) <= PREAMBLE_TAIL;
-          narrow_coherence_rsp_snd_data_in(GLOB_PHYS_ADDR_BITS - 1 downto 0) <= r.addr;
+          -- r.addr was received through a payload of this same width, so the
+          -- resize cannot drop a set bit.
+          narrow_coherence_rsp_snd_data_in(COH_PAYLOAD_WIDTH - 1 downto 0) <= noc_addr_to_payload(r.addr, COH_PAYLOAD_WIDTH);
           narrow_coherence_rsp_snd_wrreq   <= '1';
           if r.msg = REQ_PUTM then
             v.state := wr_request;
@@ -645,7 +699,9 @@ begin  -- rtl
       when send_address =>
         if v.ready = '1' then
           narrow_coherence_rsp_snd_data_in(this_coh_flit_size - 1 downto this_coh_flit_size - PREAMBLE_WIDTH) <= PREAMBLE_BODY;
-          narrow_coherence_rsp_snd_data_in(GLOB_PHYS_ADDR_BITS - 1 downto 0) <= r.addr;
+          -- r.addr was received through a payload of this same width, so the
+          -- resize cannot drop a set bit.
+          narrow_coherence_rsp_snd_data_in(COH_PAYLOAD_WIDTH - 1 downto 0) <= noc_addr_to_payload(r.addr, COH_PAYLOAD_WIDTH);
           narrow_coherence_rsp_snd_wrreq   <= '1';
           v.count                   := r.count - 1;
           -- L2 cache alwasy uses hsize equal to data widht. So use deafult incr
@@ -971,6 +1027,8 @@ begin  -- rtl
     ahbmo.hbusreq <= r.hbusreq;
     ahbmo.hlock   <= '0';
     ahbmo.htrans  <= r.htrans;
+    -- HADDR is GLOB_PHYS_ADDR_BITS wide: drive the full system address. Board
+    -- (MIG) translation happens only at the memory AXI boundary.
     ahbmo.haddr   <= r.addr;
     ahbmo.hwrite  <= r.hwrite;
     ahbmo.hsize   <= r.hsize;

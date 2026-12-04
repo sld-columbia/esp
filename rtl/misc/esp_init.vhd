@@ -3,6 +3,7 @@
 
 library ieee;
 use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
 
 use work.esp_global.all;
 use work.amba.all;
@@ -241,7 +242,7 @@ begin  -- architecture rtl
   ahbmo.hbusreq                         <= msto.hbusreq;
   ahbmo.hlock                           <= msto.hlock;
   ahbmo.htrans                          <= msto.htrans;
-  ahbmo.haddr                           <= msto.haddr;
+  ahbmo.haddr                           <= std_logic_vector(resize(unsigned(msto.haddr), ahbmo.haddr'length));
   ahbmo.hwrite                          <= msto.hwrite;
   ahbmo.hsize                           <= msto.hsize;
   ahbmo.hburst                          <= msto.hburst;

@@ -21,7 +21,10 @@ module noc2aximst #(
     parameter integer narrow_noc         = 0,
     parameter integer cacheline          = 4,
     parameter integer this_coh_flit_size = 34,
-    parameter integer dma_multi_ot       = 0    //Enable multiple outstanding DMA reads
+    parameter integer dma_multi_ot       = 0,   // Enable multiple outstanding DMA reads
+    parameter integer native_dma_fence   = CFG_CACHE_DMA_FENCE,
+    parameter integer noc_xlen           = 1 << GLOB_YX_WIDTH,
+    parameter integer noc_ylen           = 1 << GLOB_YX_WIDTH
 ) (
     input logic                               ARESETn,
     input logic                               ACLK,
@@ -57,8 +60,8 @@ module noc2aximst #(
     output logic                              W_VALID,
     input  logic                              W_READY,
     input  logic [                     1 : 0] B_ID,
-    input  logic [                     1 : 0] B_RESP,       // not used
-    input  logic                              B_VALID,      // not used
+    input  logic [                     1 : 0] B_RESP,
+    input  logic                              B_VALID,
     output logic                              B_READY,
     output logic                              coherence_req_rdreq,
     input  logic [  this_coh_flit_size-1 : 0] coherence_req_data_out,
@@ -156,6 +159,7 @@ module noc2aximst #(
     localparam DMA_WRITE_DATA = 5'b10010;
     //parameter DMA_WRITE_LAST_DATA      = 5'b10011;
     localparam DMA_WRITE_DATA_COH = 5'b10100;
+    localparam DMA_FENCE_WAIT = 5'b11000;
     localparam DMA_WRITE_DATA_ETH = 5'b10101;
 
     localparam int unsigned DMA_AXI_SIZE = (ARCH_BITS == 32 || eth_dma == 1) ? XSIZE_WORD : XSIZE_DWORD;
@@ -178,7 +182,7 @@ module noc2aximst #(
 
     logic                                     ctx_valid       [0:MAX_DMA_OT-1];
     logic [            DMA_NOC_FLIT_SIZE-1:0] ctx_rsp_header  [0:MAX_DMA_OT-1];
-    // AXI bursts still to drain for the context after its first one.
+    // AXI beats still to drain, minus one. The NoC packet may span several bursts.
     logic [                             31:0] ctx_count       [0:MAX_DMA_OT-1];
     logic [$clog2(DMA_NOC_WIDTH/ARCH_BITS):0] ctx_word_cnt    [0:MAX_DMA_OT-1];
     logic [                DMA_NOC_WIDTH-1:0] ctx_noc_data    [0:MAX_DMA_OT-1];
@@ -202,24 +206,9 @@ module noc2aximst #(
         end
     end
 
-    // Continuation AR issue: a >256-beat request becomes several back-to-back
-    // AXI bursts (same AR_ID), published as one context on the first AR so
-    // the response FSM can drain it while later ARs are still issuing.
-
-    // Correctness assumes the memory returns bursts in the order ARs were accepted 
-    logic [         31:0] req_bursts;  // ceil(beats/256) for the request in flight
-    logic [         31:0] req_bursts_next;  // combinational, from the length flit
-    logic                 req_bursts_en;  // latch req_bursts_next / last_len_next
-    logic [         31:0] ar_left;  // ARs still to issue, current one included; rests at 1
-    logic                 ar_left_dec;  // a non-final AR of the request was accepted
-    logic [          7:0] last_len;  // AR_LEN of the final burst: (beats-1) mod 256
-    logic [          7:0] last_len_next;
-    logic                 ctx_burst_dec;  // one burst of the active context has drained
-    logic                 ar_first;  // the next AR is the first of its request
-    // Index of the context the request in flight was allocated. ctx_alloc_idx is
-    // combinational from ctx_valid, so the cycle after ctx_alloc_en it already
-    // points at the next free slot; continuation ARs must keep the index that
-    // was published, or the response FSM never accepts their data.
+    // Latch the free slot at the length flit. A different context can retire
+    // while AR is stalled. Every burst of this packet keeps the captured ID.
+    logic capture_ctx_idx;
     logic [CTX_IDX_W-1:0] ctx_cur_idx;
 
     // Response FSM states: DMA_RSP_IDLE waits for a context to need draining,
@@ -270,9 +259,25 @@ module noc2aximst #(
 
     // Known gap: a younger write can still overtake an older in-flight read
     // (WAR direction), unaddressed; a per-address CAM is the precise fix.
-    logic [                              7:0] pending_writes;
+    localparam bit FENCE_ENABLED = native_dma_fence != 0 && eth_dma == 0;
+    // All AWs use mst_index. AXI consequently orders their B responses, even
+    // when the requests came from distinct NoC sources or a packet was split.
+    localparam int WRITE_SLOTS = 8;
+    localparam int MAX_PENDING_WRITES = FENCE_ENABLED ? WRITE_SLOTS : 255;
+    logic [$clog2(MAX_PENDING_WRITES+1)-1:0] pending_writes;
+    localparam int SOURCE_BITS = $clog2(noc_xlen) + $clog2(noc_ylen);
+    localparam int OWNER_WIDTH = (SOURCE_BITS == 0) ? 1 : SOURCE_BITS;
+    localparam int SOURCE_COUNT = 1 << SOURCE_BITS;
+    localparam int ACK_ERROR_BIT = DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH -
+        4*GLOB_YX_WIDTH - `MSG_TYPE_WIDTH - `RESERVED_WIDTH;
+    wire write_credit = pending_writes < MAX_PENDING_WRITES;
+    wire fence_head = FENCE_ENABLED && dma_head_msg == DMA_FENCE_REQ &&
+                      dma_preamble == PREAMBLE_1FLIT;
+    logic fence_error;
+    logic fence_delivered;
     wire                                      aw_hs = AW_VALID & AW_READY;
-    wire                                      b_hs = B_VALID & B_READY;
+    wire                                      b_hs = B_VALID && B_READY &&
+                                                     (!FENCE_ENABLED || B_ID == AW_ID);
 
     always_comb begin
         ns = cs;
@@ -292,6 +297,7 @@ module noc2aximst #(
         reserved = 0;
         sample_header = 1'b0;
         sample_dma_header = 1'b0;
+        fence_delivered = 1'b0;
         coherence_req_rdreq = 0;
         coherence_rsp_snd_data_in = 0;  //TODO: change this to an assign
         coherence_rsp_snd_wrreq = 1'b0;
@@ -306,11 +312,7 @@ module noc2aximst #(
         dma_rsp_next = dma_rsp_state;
         ctx_alloc_en = 1'b0;
         ctx_free_en = 1'b0;
-        ctx_burst_dec = 1'b0;
-        req_bursts_next = '0;
-        req_bursts_en = 1'b0;
-        last_len_next = '0;
-        ar_left_dec = 1'b0;
+        capture_ctx_idx = 1'b0;
         rsp_fifo_push = 1'b0;
         rsp_fifo_pop = 1'b0;
         rsp_data_handshake = 1'b0;
@@ -361,7 +363,7 @@ module noc2aximst #(
                         ns.dma_size = dma_code_to_axi_size(
                             reserved[DMA_HDR_SIZE_MSB:DMA_HDR_SIZE_LSB]
                         );
-                    next_state        = DMA_RECEIVE_ADDRESS;
+                    next_state        = fence_head ? DMA_FENCE_WAIT : DMA_RECEIVE_ADDRESS;
                     sample_dma_header = 1'b1;
                 end
                 ns.burst_flag   = 0;
@@ -383,7 +385,7 @@ module noc2aximst #(
                         else if (ARCH_BITS == 64 && cs.hsize_msb == 1) ns.ar_size = XSIZE_DWORD;
                         else ns.ar_size = XSIZE_WORD;
                         if (axitran == 0) begin
-                            ns.ar_len   = cacheline - 1;
+                            plan_burst(ns.ar_addr, ns.ar_size, cacheline, ns.ar_len, ns.count);
                             ns.ar_valid = 1'b1;
                             next_state  = READ_REQUEST;
                         end else next_state = RECEIVE_LENGTH;
@@ -428,15 +430,9 @@ module noc2aximst #(
             RECEIVE_LENGTH: begin
                 if (coherence_req_empty == 1'b0) begin
                     coherence_req_rdreq = 1'b1;
-                    ns.count            = coherence_req_data_out[11 : 0] - 1;
-                    ns.ar_valid         = 1'b1;
-                    if (ns.count > 255) begin
-                        ns.ar_len = 255;
-                        ns.count  = ns.count - 255;
-                    end else begin
-                        ns.ar_len = ns.count;
-                        ns.count  = 0;
-                    end
+                    plan_burst(cs.ar_addr, cs.ar_size, {20'b0, coherence_req_data_out[11:0]},
+                               ns.ar_len, ns.count);
+                    ns.ar_valid = 1'b1;
                     next_state = READ_REQUEST;
                 end
             end
@@ -479,14 +475,8 @@ module noc2aximst #(
                                 next_state                = RECEIVE_HEADER;
                             end else begin  // If another burst is needed
                                 coherence_rsp_snd_data_in = {PREAMBLE_BODY, coh_rd_data_flit};
-                                if (cs.count > 256) begin
-                                    ns.ar_len = 255;
-                                    ns.count  = cs.count - 256;
-                                end else begin
-                                    ns.ar_len = cs.count - 1;
-                                    ns.count  = 0;
-                                end
-                                ns.ar_addr    = cs.ar_addr + ((cs.ar_len + 1) << cs.ar_size);
+                                ns.ar_addr = next_burst_addr(cs.ar_addr, cs.ar_len, cs.ar_size);
+                                plan_burst(ns.ar_addr, cs.ar_size, cs.count, ns.ar_len, ns.count);
                                 ns.burst_flag = 1;
                                 ns.ar_valid   = 1'b1;
                                 next_state    = READ_REQUEST;
@@ -498,7 +488,7 @@ module noc2aximst #(
 
             WRITE_REQUEST: begin
                 ns.aw_valid = 1'b1;
-                if (AW_READY == 1'b1) begin
+                if (aw_hs) begin
                     if (cs.msg == AHB_WR && ARCH_BITS == 64) next_state = WRITE_DATA_EDCL;
                     else next_state = WRITE_DATA;
                     ns.aw_valid = 1'b0;
@@ -515,7 +505,7 @@ module noc2aximst #(
                 end
             end
             WRITE_RESPONSE_WAIT: begin
-                if (B_VALID == 1'b1) begin
+                if (b_hs && (!FENCE_ENABLED || pending_writes == 1)) begin
                     if (cs.preamble_flag == PREAMBLE_BODY) begin
                         ns.aw_addr  = get_next_axi_addr(cs.aw_addr, cs.aw_size);
                         next_state  = WRITE_REQUEST;
@@ -571,16 +561,16 @@ module noc2aximst #(
                             next_state      = DMA_WRITE_REQUEST;
                         end
 
-                        if (cs.dma_size_valid == 1'b1) begin
-                            ns.aw_size = cs.dma_size;
-                        end
-
-                        // Preserve legacy coherent-DMA behavior unless an explicit
-                        // size override is present. Non-coherent split DMA packets
-                        // use the decoded size to rebuild the original AXI WSTRB.
-                        ns.w_strb = '0;
-                        if (cs.msg == REQ_DMA_WRITE && cs.dma_size_valid == 1'b0) begin
-                            ns.w_strb = {AW{1'b1}};
+                        if (cs.dma_size_valid) begin
+                            // tp_axislv2noc emits one packet per partial write.
+                            // Preserve the DDR word's byte layout using WSTRB,
+                            // with an aligned word-sized AXI write so all selected
+                            // lanes are legal for AWADDR and AWSIZE.
+                            ns.w_strb = compute_axi_wstrb(cs.dma_size, ns.aw_addr);
+                            ns.aw_addr[$clog2(AW)-1:0] = '0;
+                            ns.aw_size = $clog2(AW);
+                        end else if (cs.msg == REQ_DMA_WRITE) begin
+                            ns.w_strb = '1;
                         end else begin
                             ns.w_strb = compute_axi_wstrb(ns.aw_size, ns.aw_addr);
                         end
@@ -591,32 +581,14 @@ module noc2aximst #(
             DMA_RECEIVE_READ_LENGTH: begin
                 if (dma_rcv_empty == 1'b0) begin
                     dma_rcv_rdreq   = 1'b1;
-                    ns.count        = dma_rcv_data_out[31:0] - 1;
-                    // Multi-OT: ceil(beats/256) bursts and the final burst's
-                    // length, computed up front so the context can publish on
-                    // the first AR. cs.count/ns.ar_len below is classic-path only.
-                    req_bursts_next = (dma_rcv_data_out[31:0] + 32'd255) >> 8;
-                    last_len_next   = dma_rcv_data_out[7:0] - 8'd1;
-                    req_bursts_en   = 1'b1;
                     if (eth_dma == 1) begin
                         ns.ar_len = 0;
-                    end else if (ns.count > 255) begin
-                        ns.ar_len = 255;
-                        ns.count  = ns.count - 255;
+                        ns.count = dma_rcv_data_out[31:0] - 1;
                     end else begin
-                        ns.ar_len = ns.count;
-                        ns.count  = 0;
+                        plan_burst(cs.ar_addr, cs.ar_size, dma_rcv_data_out[31:0], ns.ar_len, ns.count);
                     end
-                    // Classic path pre-sets ar_valid here; multi-OT must not,
-                    // since the RAW gate can hold dma_ar_valid low on entry,
-                    // and `dma_ar_valid | cs.ar_valid` would then emit a
-                    // spurious orphan AR (AR_ID=mst_index, no context), wedging the R channel.
-                    if (!MULTI_OT) ns.ar_valid = 1'b1;
-                    // The multi-outstanding path counts bursts with req_bursts and
-                    // ar_left and never drains cs.count. Clear it so that a later
-                    // coherence read on the axitran = 0 path, which does not reload
-                    // the count, does not issue extra bursts.
-                    if (MULTI_OT) ns.count = 0;
+                    if (MULTI_OT) capture_ctx_idx = 1'b1;
+                    else ns.ar_valid = 1'b1;
                     next_state = DMA_READ_REQUEST;
                 end
             end
@@ -645,25 +617,22 @@ module noc2aximst #(
                 end else if (pending_writes == '0) begin
                     // Hand the fabric every burst before returning to
                     // RECEIVE_HEADER, so no other request's AR can interleave.
-                    // Every AR shares one id: the first uses the free slot,
+                    // Every AR shares the ID captured when the length flit arrived.
                     dma_ar_valid = 1'b1;
                     dma_ar_addr  = cs.ar_addr;
-                    dma_ar_len   = (ar_left > 32'd1) ? 8'd255 : last_len;
+                    dma_ar_len   = cs.ar_len;
                     dma_ar_size  = cs.ar_size;
                     dma_ar_prot  = cs.ar_prot;
-                    dma_ar_id    = 2'(ar_first ? ctx_alloc_idx : ctx_cur_idx);
+                    dma_ar_id    = 2'(ctx_cur_idx);
                     if (AR_READY == 1'b1) begin
-                        // Publish the context on the first AR so the response
-                        // FSM can drain burst 1 while later ARs are still being
-                        // issued. ar_first is true only for that first AR.
-                        if (ar_first) begin
+                        if (!cs.burst_flag) begin
                             ctx_alloc_en  = 1'b1;
                             rsp_fifo_push = 1'b1;
                         end
-                        if (ar_left > 32'd1) begin
-                            ar_left_dec = 1'b1;
-                            ns.ar_addr  = cs.ar_addr + ((dma_ar_len + 1) << cs.ar_size);
-                            next_state  = DMA_READ_REQUEST;
+                        if (cs.count != 0) begin
+                            ns.burst_flag = 1'b1;
+                            ns.ar_addr = next_burst_addr(cs.ar_addr, cs.ar_len, cs.ar_size);
+                            plan_burst(ns.ar_addr, cs.ar_size, cs.count, ns.ar_len, ns.count);
                         end else begin
                             next_state = RECEIVE_HEADER;
                         end
@@ -693,60 +662,58 @@ module noc2aximst #(
                             ns.word_cnt = cs.word_cnt + 1;
                         end
 
-                        if (R_LAST == 1'b0) begin
-                            if ((ns.word_cnt == DMA_NOC_WIDTH / ARCH_BITS) || (eth_dma == 1)) begin
-                                ns.word_cnt     = 0;
-                                dma_snd_wrreq   = 1'b1;
+                        // A page boundary may fall in the middle of a wide
+                        // NoC payload. Preserve the partial flit across ARs.
+                        if (R_LAST && cs.count == 0) begin
+                            ns.word_cnt = 0;
+                            dma_snd_wrreq = 1'b1;
+                            dma_snd_data_in = {PREAMBLE_TAIL, ns.dma_noc_data};
+                            next_state = RECEIVE_HEADER;
+                        end else begin
+                            if (ns.word_cnt == DMA_NOC_WIDTH / ARCH_BITS || eth_dma == 1) begin
+                                ns.word_cnt = 0;
+                                dma_snd_wrreq = 1'b1;
                                 dma_snd_data_in = {PREAMBLE_BODY, ns.dma_noc_data};
                             end
-                        end else begin
-                            ns.word_cnt   = 0;
-                            dma_snd_wrreq = 1'b1;
-                            if (cs.count == 0) begin
-                                dma_snd_data_in = {PREAMBLE_TAIL, ns.dma_noc_data};
-                                next_state      = RECEIVE_HEADER;
-                            end else begin
-                                dma_snd_data_in = {PREAMBLE_BODY, ns.dma_noc_data};
+                            if (R_LAST) begin
+                                ns.ar_addr = next_burst_addr(cs.ar_addr, cs.ar_len, cs.ar_size);
                                 if (eth_dma == 1) begin
-                                    ns.ar_len  = 0;
-                                    ns.count   = cs.count - 1;
-                                    ns.ar_addr = cs.ar_addr + 4;
-                                end else if (cs.count > 256) begin
-                                    ns.ar_len  = 255;
-                                    ns.count   = cs.count - 256;
-                                    ns.ar_addr = cs.ar_addr + ((cs.ar_len + 1) << cs.ar_size);
+                                    ns.ar_len = 0;
+                                    ns.count = cs.count - 1;
                                 end else begin
-                                    ns.ar_len  = cs.count - 1;
-                                    ns.count   = 0;
-                                    ns.ar_addr = cs.ar_addr + ((cs.ar_len + 1) << cs.ar_size);
+                                    plan_burst(ns.ar_addr, cs.ar_size, cs.count, ns.ar_len, ns.count);
                                 end
-                                ns.burst_flag = 1;  // Give the new address for the new burst
-                                ns.ar_valid   = 1'b1;
-                                next_state    = DMA_READ_REQUEST;
+                                ns.burst_flag = 1'b1;
+                                ns.ar_valid = 1'b1;
+                                next_state = DMA_READ_REQUEST;
                             end
                         end
                     end
                 end
             end
 
+            DMA_FENCE_WAIT: begin
+                // Stop later AXI issues until every write before this marker
+                // has a B. Finish older read response packets before the ACK.
+                if (pending_writes == 0 && !any_ctx_valid && !dma_snd_full) begin
+                    dma_snd_data_in = dma_header_reg;
+                    dma_snd_data_in[ACK_ERROR_BIT] = fence_error;
+                    dma_snd_wrreq = 1'b1;
+                    fence_delivered = 1'b1;
+                    next_state = RECEIVE_HEADER;
+                end
+            end
+
             DMA_RECEIVE_WRITE_LENGTH: begin
                 if (dma_rcv_empty == 1'b0) begin
                     dma_rcv_rdreq = 1'b1;
-                    ns.count      = dma_rcv_data_out[31:0] - 1;
                     if (eth_dma == 1) begin
-                        ns.aw_len   = 0;
-                        ns.word_rem = 0;
-                        ns.count    = 0;
-                    end else if (ns.count > 255) begin
-                        ns.aw_len   = 255;
-                        ns.word_rem = 255;
-                        ns.count    = ns.count - 255;
-
+                        ns.aw_len = 0;
+                        ns.count = 0;
                     end else begin
-                        ns.aw_len   = ns.count;
-                        ns.word_rem = ns.count;
-                        ns.count    = 0;
+                        plan_burst(cs.aw_addr, cs.aw_size, dma_rcv_data_out[31:0], ns.aw_len, ns.count);
                     end
+                    ns.word_rem = ns.aw_len;
                     next_state  = DMA_WRITE_REQUEST;
                     ns.aw_valid = 1'b1;
                 end
@@ -754,7 +721,7 @@ module noc2aximst #(
 
             DMA_WRITE_REQUEST: begin
                 ns.aw_valid = 1'b1;
-                if (AW_READY == 1'b1) begin
+                if (aw_hs) begin
                     if (cs.msg == REQ_DMA_WRITE && eth_dma == 1) next_state = DMA_WRITE_DATA_ETH;
                     else begin
                         if (cs.coh_dma_flag) next_state = DMA_WRITE_DATA_COH;
@@ -762,8 +729,7 @@ module noc2aximst #(
                     end
 
                     //Pipeline prefetch for DMA except ethernet
-                    if (eth_dma != 1) begin
-                        ns.sample_flag = 2'b00;
+                    if (eth_dma != 1 && cs.sample_flag == 2'b00) begin
                         if (dma_rcv_empty == 1'b0) begin
                             dma_rcv_rdreq = 1'b1;
                             ns.dma_flit   = dma_rcv_data_out;
@@ -776,94 +742,36 @@ module noc2aximst #(
             end
 
             DMA_WRITE_DATA: begin
-                // 1. If we have PREFETCHED data (or are busy unpacking a wide flit)
-                if (cs.sample_flag != 2'b00) begin
-                    if (W_READY == 1'b1) begin
-                        ns.word_cnt    = cs.word_cnt + 1;
-                        ns.sample_flag = 2'b00;
-
-                        if (cs.word_rem == 0) begin
-                            // BURST IS DONE
-                            ns.word_cnt = 0;
-                            if (cs.count == 0 || cs.sample_flag == 2'b10) begin
-                                next_state = RECEIVE_HEADER;
-                            end else begin
-                                ns.aw_valid = 1'b1;
-                                next_state  = DMA_WRITE_REQUEST;
-                                // Start next burst logic
-                                if (cs.count > 256) begin
-                                    ns.aw_len   = 255;
-                                    ns.word_rem = 255;
-                                    ns.count    = cs.count - 256;
-                                end else begin
-                                    ns.aw_len   = cs.count - 1;
-                                    ns.word_rem = cs.count - 1;
-                                    ns.count    = 0;
-                                end
-                                ns.aw_addr = cs.aw_addr + ((cs.aw_len + 1) << cs.aw_size);
-                            end
-                        end else begin
-                            ns.word_rem = cs.word_rem - 1;
-                            // BURST CONTINUES
-                            if ((ns.word_cnt == DMA_NOC_WIDTH / ARCH_BITS) || (eth_dma == 1)) begin
-                                // Flit exhausted, need to fetch the next one from NoC
-                                ns.word_cnt = 0;
-                                if (dma_rcv_empty == 1'b0) begin
-                                    dma_rcv_rdreq = 1'b1;
-                                    ns.dma_flit   = dma_rcv_data_out;
-                                    if (dma_rcv_data_out[DMA_NOC_FLIT_SIZE-1:DMA_NOC_FLIT_SIZE-2] == 2'b10)
-                                        ns.sample_flag = 2'b10;
-                                    else ns.sample_flag = 2'b01;
-                                    ns.word_rem = cs.word_rem - 1;
-                                end
-                            end else begin
-                                // Flit still has more words to unpack
-                                ns.sample_flag = 2'b11;
-                            end
-                        end
+                // Keep a partially consumed flit across AW handshakes. A short
+                // first burst need not end on the final word of a NoC flit.
+                if (cs.sample_flag != 0 || !dma_rcv_empty) begin
+                    if (cs.sample_flag == 0) begin
+                        dma_rcv_rdreq = 1'b1;
+                        ns.dma_flit = dma_rcv_data_out;
+                        ns.sample_flag = 2'b01;
                     end
-                end  // 2. If we do NOT have prefetched data, but the NoC queue has data NOW
-                else if (cs.sample_flag == 2'b00 && dma_rcv_empty == 1'b0) begin
-                    dma_rcv_rdreq = 1'b1;
-                    ns.dma_flit   = dma_rcv_data_out;
-
-                    if (dma_rcv_data_out[DMA_NOC_FLIT_SIZE-1:DMA_NOC_FLIT_SIZE-2] == 2'b10)
-                        ns.sample_flag = 2'b10;
-                    else ns.sample_flag = 2'b01;
-
-                    if (W_READY == 1'b1) begin
-                        ns.word_cnt    = cs.word_cnt + 1;
-                        ns.sample_flag = 2'b00;
-
-                        if (cs.word_rem == 0) begin
-                            // BURST IS DONE
+                    if (W_READY) begin
+                        if (cs.word_cnt == DMA_NOC_WIDTH / ARCH_BITS - 1) begin
                             ns.word_cnt = 0;
-                            if (cs.count == 0) begin
-                                next_state = RECEIVE_HEADER;
-                            end else begin
-                                ns.aw_valid = 1'b1;
-                                next_state  = DMA_WRITE_REQUEST;
-                                // Start next burst logic
-                                if (cs.count > 256) begin
-                                    ns.aw_len   = 255;
-                                    ns.word_rem = 255;
-                                    ns.count    = cs.count - 256;
-                                end else begin
-                                    ns.aw_len   = cs.count - 1;
-                                    ns.word_rem = cs.count - 1;
-                                    ns.count    = 0;
-                                end
-                                ns.aw_addr = cs.aw_addr + ((cs.aw_len + 1) << cs.aw_size);
+                            ns.sample_flag = 0;
+                            if (cs.sample_flag != 0 && cs.word_rem != 0 && !dma_rcv_empty) begin
+                                dma_rcv_rdreq = 1'b1;
+                                ns.dma_flit = dma_rcv_data_out;
+                                ns.sample_flag = 2'b01;
                             end
+                        end else ns.word_cnt = cs.word_cnt + 1;
+
+                        if (cs.word_rem != 0) ns.word_rem = cs.word_rem - 1;
+                        else if (cs.count != 0) begin
+                            ns.aw_addr = next_burst_addr(cs.aw_addr, cs.aw_len, cs.aw_size);
+                            plan_burst(ns.aw_addr, cs.aw_size, cs.count, ns.aw_len, ns.count);
+                            ns.word_rem = ns.aw_len;
+                            ns.aw_valid = 1'b1;
+                            next_state = DMA_WRITE_REQUEST;
                         end else begin
-                            // BURST CONTINUES
-                            if ((ns.word_cnt == DMA_NOC_WIDTH / ARCH_BITS) || (eth_dma == 1)) begin
-                                ns.word_cnt = 0;
-                                //We don't prefetch here because we already used our 1 read
-                            end else begin
-                                ns.sample_flag = 2'b11;
-                            end
-                            ns.word_rem = cs.word_rem - 1;
+                            ns.word_cnt = 0;
+                            ns.sample_flag = 0;
+                            next_state = RECEIVE_HEADER;
                         end
                     end
                 end
@@ -948,30 +856,17 @@ module noc2aximst #(
                         fix_endian(R_DATA, little_end);
                     rsp_word_cnt_next = ctx_word_cnt[active_ctx] + 1;
 
-                    if (R_LAST == 1'b0) begin
-                        if ((rsp_word_cnt_next == DMA_NOC_WIDTH / ARCH_BITS) ||
-                            (eth_dma == 1)) begin
-                            rsp_word_cnt_next = 0;
-                            dma_snd_wrreq     = 1'b1;
-                            dma_snd_data_in   = {PREAMBLE_BODY, rsp_noc_data_next};
-                        end
-                    end else begin
+                    if (R_LAST && ctx_count[active_ctx] == 0) begin
                         rsp_word_cnt_next = 0;
-                        dma_snd_wrreq     = 1'b1;
-                        if (ctx_count[active_ctx] == 0) begin
-                            // Final burst - send tail and free the context.
-                            dma_snd_data_in = {PREAMBLE_TAIL, rsp_noc_data_next};
-                            ctx_free_en     = 1'b1;
-                            rsp_fifo_pop    = 1'b1;
-                            dma_rsp_next    = DMA_RSP_IDLE;
-                        end else begin
-                            // More bursts of this request are already queued at
-                            // the fabric and return in order: account for the
-                            // burst and keep streaming the same packet.
-                            dma_snd_data_in = {PREAMBLE_BODY, rsp_noc_data_next};
-                            ctx_burst_dec   = 1'b1;
-                            dma_rsp_next    = DMA_RSP_DATA;
-                        end
+                        dma_snd_wrreq = 1'b1;
+                        dma_snd_data_in = {PREAMBLE_TAIL, rsp_noc_data_next};
+                        ctx_free_en = 1'b1;
+                        rsp_fifo_pop = 1'b1;
+                        dma_rsp_next = DMA_RSP_IDLE;
+                    end else if (rsp_word_cnt_next == DMA_NOC_WIDTH / ARCH_BITS) begin
+                        rsp_word_cnt_next = 0;
+                        dma_snd_wrreq = 1'b1;
+                        dma_snd_data_in = {PREAMBLE_BODY, rsp_noc_data_next};
                     end
                 end
             end
@@ -1107,7 +1002,7 @@ module noc2aximst #(
     assign AR_SIZE  = dma_ar_valid ? dma_ar_size : cs.ar_size;
     assign AR_PROT  = dma_ar_valid ? dma_ar_prot : cs.ar_prot;
     assign AR_ID    = dma_ar_valid ? dma_ar_id : mst_index;
-    assign AW_VALID = cs.aw_valid;
+    assign AW_VALID = cs.aw_valid && write_credit;
     assign AW_ADDR  = cs.aw_addr;
     assign AW_LEN   = cs.aw_len;
     assign AW_SIZE  = cs.aw_size;
@@ -1117,7 +1012,44 @@ module noc2aximst #(
     assign R_READY  = r_ready_comb;
     assign W_DATA   = w_data_comb;
     assign W_STRB   = w_strb_comb;
-    assign B_READY  = 1'b1;
+    assign B_READY  = !FENCE_ENABLED || pending_writes != 0;
+
+    if (FENCE_ENABLED) begin : track_write_owners
+        typedef logic [OWNER_WIDTH-1:0] owner_t;
+        typedef struct packed { logic native_write; owner_t source; } write_owner_t;
+        write_owner_t owners [WRITE_SLOTS];
+        logic [$clog2(WRITE_SLOTS)-1:0] head, tail;
+        logic [SOURCE_COUNT-1:0] failed;
+        owner_t source_q;
+        wire [GLOB_YX_WIDTH-1:0] source_y = dma_rcv_data_out[DMA_NOC_FLIT_SIZE-`PREAMBLE_WIDTH-1 -: GLOB_YX_WIDTH];
+        wire [GLOB_YX_WIDTH-1:0] source_x = dma_rcv_data_out[DMA_NOC_FLIT_SIZE-`PREAMBLE_WIDTH-GLOB_YX_WIDTH-1 -: GLOB_YX_WIDTH];
+        assign fence_error = failed[source_q];
+
+        always_ff @(posedge ACLK or negedge ARESETn) begin
+            if (!ARESETn) begin
+                head <= '0;
+                tail <= '0;
+                failed <= '0;
+                source_q <= '0;
+            end else begin
+                if (sample_dma_header)
+                    source_q <= (owner_t'(source_y) << $clog2(noc_xlen)) | owner_t'(source_x);
+                if (aw_hs) begin
+                    owners[tail] <= {current_state == DMA_WRITE_REQUEST && cs.msg == DMA_FROM_DEV, source_q};
+                    tail <= tail + 1'b1;
+                end
+                if (b_hs) begin
+                    if (owners[head].native_write && B_RESP[1])
+                        failed[owners[head].source] <= 1'b1;
+                    head <= head + 1'b1;
+                end
+                // No B may be pending when the reply is accepted.
+                if (fence_delivered) failed[source_q] <= 1'b0;
+            end
+        end
+    end else begin : legacy_writes
+        assign fence_error = 1'b0;
+    end
 
     // Posted-write counter (RAW fix, see declaration). ++ on AW, -- on B;
     // simultaneous AW+B nets to zero. Coherence writes also wait for theirs
@@ -1129,10 +1061,10 @@ module noc2aximst #(
             case ({
                 aw_hs, b_hs
             })
-                2'b10:   pending_writes <= pending_writes + 8'd1;
+                2'b10:   pending_writes <= pending_writes + 1'b1;
                 // Saturate at zero: a spurious/unmatched B must never wrap
                 // the counter to 0xFF and wedge the read gate permanently.
-                2'b01:   pending_writes <= (pending_writes == '0) ? '0 : pending_writes - 8'd1;
+                2'b01:   pending_writes <= (pending_writes == '0) ? '0 : pending_writes - 1'b1;
                 default: pending_writes <= pending_writes;
             endcase
         end
@@ -1189,23 +1121,19 @@ module noc2aximst #(
                 ctx_word_cnt[k]   <= '0;
                 ctx_noc_data[k]   <= '0;
             end
-            req_bursts  <= '0;
-            ar_left     <= '0;
-            last_len    <= '0;
-            ar_first    <= 1'b1;
             ctx_cur_idx <= '0;
         end else begin
             dma_rsp_state <= dma_rsp_next;
 
-            // Allocate a context on the first AR handshake of a request: the
-            // response header to echo, and the number of AXI bursts still to
-            // drain after the first one, i.e. ceil(beats/256) - 1.
+            // At the first AR, count covers future bursts and ARLEN is the
+            // current burst's beats minus one. This sum fits even at 2^32-1 beats.
+            if (capture_ctx_idx) ctx_cur_idx <= ctx_alloc_idx;
             if (ctx_alloc_en) begin
-                ctx_valid[ctx_alloc_idx]      <= 1'b1;
-                ctx_rsp_header[ctx_alloc_idx] <= dma_header_reg;
-                ctx_count[ctx_alloc_idx]      <= req_bursts - 32'd1;
-                ctx_word_cnt[ctx_alloc_idx]   <= '0;
-                ctx_noc_data[ctx_alloc_idx]   <= '0;
+                ctx_valid[ctx_cur_idx]      <= 1'b1;
+                ctx_rsp_header[ctx_cur_idx] <= dma_header_reg;
+                ctx_count[ctx_cur_idx]      <= cs.count + {24'b0, cs.ar_len};
+                ctx_word_cnt[ctx_cur_idx]   <= '0;
+                ctx_noc_data[ctx_cur_idx]   <= '0;
             end
 
             // Free on response-tail.
@@ -1217,36 +1145,20 @@ module noc2aximst #(
             if (rsp_data_handshake) begin
                 ctx_word_cnt[active_ctx] <= rsp_word_cnt_next;
                 ctx_noc_data[active_ctx] <= rsp_noc_data_next;
+                ctx_count[active_ctx] <= ctx_count[active_ctx] - 32'd1;
             end
-
-            // Continuation-AR bookkeeping. The burst count and the final burst
-            // length are latched when the length flit arrives; ar_first marks
-            // the AR that publishes the context; ar_left counts the ARs still
-            // to issue for the request in flight.
-            if (req_bursts_en) begin
-                req_bursts <= req_bursts_next;
-                ar_left    <= req_bursts_next;
-                last_len   <= last_len_next;
-            end
-            if (ar_left_dec) ar_left <= ar_left - 32'd1;
-            if (ctx_alloc_en) ctx_cur_idx <= ctx_alloc_idx;
-            if (ctx_alloc_en) ar_first <= 1'b0;
-            else if (req_bursts_en) ar_first <= 1'b1;
-
-            // One burst of the active context has finished draining.
-            if (ctx_burst_dec) ctx_count[active_ctx] <= ctx_count[active_ctx] - 32'd1;
 
             // Response FIFO push/pop. Both can fire in the same cycle when a
             // freeing context is immediately replaced by a new allocation.
             if (rsp_fifo_push && !rsp_fifo_pop) begin
-                rsp_fifo[rsp_fifo_wr] <= ctx_alloc_idx;
+                rsp_fifo[rsp_fifo_wr] <= ctx_cur_idx;
                 rsp_fifo_wr           <= rsp_fifo_wr + 1'b1;
                 rsp_fifo_cnt          <= rsp_fifo_cnt + 1'b1;
             end else if (!rsp_fifo_push && rsp_fifo_pop) begin
                 rsp_fifo_rd  <= rsp_fifo_rd + 1'b1;
                 rsp_fifo_cnt <= rsp_fifo_cnt - 1'b1;
             end else if (rsp_fifo_push && rsp_fifo_pop) begin
-                rsp_fifo[rsp_fifo_wr] <= ctx_alloc_idx;
+                rsp_fifo[rsp_fifo_wr] <= ctx_cur_idx;
                 rsp_fifo_wr           <= rsp_fifo_wr + 1'b1;
                 rsp_fifo_rd           <= rsp_fifo_rd + 1'b1;
                 // cnt unchanged
@@ -1312,14 +1224,15 @@ module noc2aximst #(
 
         input_msg_type_dma = pad_dma_rcv_data_out[DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH - 4*GLOB_YX_WIDTH - 1:DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH - 4*GLOB_YX_WIDTH - `MSG_TYPE_WIDTH];
 
-        if (input_msg_type_dma == REQ_DMA_READ) msg_type_dma = RSP_DATA_DMA;
+        if (fence_head) msg_type_dma = DMA_FENCE_ACK;
+        else if (input_msg_type_dma == REQ_DMA_READ) msg_type_dma = RSP_DATA_DMA;
         else msg_type_dma = DMA_TO_DEV;
 
         //reserved_resp_dma = 0;
         origin_y_dma = pad_dma_rcv_data_out[DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH - 1 : DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH - GLOB_YX_WIDTH];
         origin_x_dma = pad_dma_rcv_data_out[DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH - GLOB_YX_WIDTH - 1 : DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH - 2*GLOB_YX_WIDTH];
         header_v_dma = 0;
-        header_v_dma[DMA_NOC_FLIT_SIZE-1 : DMA_NOC_FLIT_SIZE-`PREAMBLE_WIDTH] = PREAMBLE_HEADER;
+        header_v_dma[DMA_NOC_FLIT_SIZE-1 : DMA_NOC_FLIT_SIZE-`PREAMBLE_WIDTH] = fence_head ? PREAMBLE_1FLIT : PREAMBLE_HEADER;
         header_v_dma[DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH - 1 : DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH - GLOB_YX_WIDTH] = local_y;
         header_v_dma[DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH - GLOB_YX_WIDTH - 1 : DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH - 2*GLOB_YX_WIDTH] = local_x;
         header_v_dma[DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH - 2*GLOB_YX_WIDTH - 1 : DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH - 3*GLOB_YX_WIDTH] = origin_y_dma;
@@ -1376,6 +1289,27 @@ module noc2aximst #(
         return data_out_word;
     endfunction
 
+    // Maximum legal AXI INCR AxLEN for this packet fragment. len and the
+    // page limit are beats minus one, so the 256-beat case fits in eight bits.
+    task automatic plan_burst(input logic [GLOB_PHYS_ADDR_BITS-1:0] addr,
+                              input logic [2:0] size, input logic [31:0] beats,
+                              output logic [7:0] len, output logic [31:0] remaining);
+        logic [11:0] page_limit;
+        logic [31:0] packet_limit;
+        page_limit = (12'hfff - addr[11:0]) >> size;
+        packet_limit = beats - 32'd1;
+        len = packet_limit > 255 ? 8'hff : packet_limit[7:0];
+        if (page_limit < len) len = page_limit[7:0];
+        remaining = packet_limit - {24'b0, len};
+    endtask
+
+    function automatic logic [GLOB_PHYS_ADDR_BITS-1:0] next_burst_addr(
+        input logic [GLOB_PHYS_ADDR_BITS-1:0] addr, input logic [7:0] len, input logic [2:0] size);
+        logic [GLOB_PHYS_ADDR_BITS-1:0] beat_bytes;
+        beat_bytes = GLOB_PHYS_ADDR_BITS'(1) << size;
+        return (addr & ~(beat_bytes - 1'b1)) + ((GLOB_PHYS_ADDR_BITS'(len) + 1'b1) << size);
+    endfunction
+
     function automatic logic [GLOB_PHYS_ADDR_BITS-1:0] get_next_axi_addr(
         input logic [GLOB_PHYS_ADDR_BITS-1:0] current_addr, input logic [2:0] axi_size);
         logic [GLOB_PHYS_ADDR_BITS-1:0] next_addr;
@@ -1405,6 +1339,13 @@ module noc2aximst #(
     // Rebuild AXI byte enables from the effective transfer size/address.
     // For WSTRB-split DMA packets the payload still carries one replicated word;
     // `W_STRB` selects the intended byte lanes at the final AXI target.
+    // Lane contract: this port carries byte address a8+k on lane AW-1-k, as the
+    // coherent REQ_GETM_* strobes above and the EDCL/Ethernet halves do. With
+    // little_end=1 the whole payload word is byte-reversed onto it, so a
+    // halfword at offset six strobes lanes 1:0, not the standard-AXI 7:6.
+    // The strobe is computed once per packet: `tp_axislv2noc` sends each split
+    // segment as a single-beat packet, and multi-beat encoded partials are
+    // not supported.
     function automatic logic [AW-1:0] compute_axi_wstrb(
         input logic [2:0] axi_size, input logic [GLOB_PHYS_ADDR_BITS-1:0] axi_addr);
         logic [AW-1:0] wstrb;

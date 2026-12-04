@@ -29,7 +29,10 @@ module ariane_wrap #(
     // Slave 5
     parameter logic [63:0] DRAMBase         = 64'h0000_0000_8000_0000,
     parameter logic [63:0] DRAMLength       = 64'h0000_0000_2000_0000,
-    parameter logic [63:0] DRAMCachedLength = 64'h0000_0000_2000_0000
+    parameter logic [63:0] DRAMCachedLength = 64'h0000_0000_2000_0000,
+    parameter logic [63:0] DRAMHighBase     = '0,
+    parameter logic [63:0] DRAMHighLength   = '0,
+    parameter logic [63:0] DRAMHighCachedLength = '0
 ) (
     input logic    clk,
     input logic    rstn,
@@ -313,6 +316,11 @@ module ariane_wrap #(
     output logic                flush_done
 );
 
+    // The PA48 crossbar sees the full core address so an unsupported upper bit
+    // selects the AXI decode-error slave before an external port narrows to PA48.
+    localparam bit HasHighDRAM = DRAMHighLength != 0;
+    localparam int DecodeAddrWidth = AXI_ADDR_WIDTH > 32 ? 64 : AXI_ADDR_WIDTH;
+
     // Base addresses for Ariane
     localparam ariane_pkg::ariane_cfg_t ArianeSocCfg = '{
         RASDepth: 2,
@@ -323,14 +331,13 @@ module ariane_wrap #(
         1,
         NonIdempotentAddrBase: {64'b0},
         NonIdempotentLength: {DRAMBase},
-        NrExecuteRegionRules: 2,
-        ExecuteRegionAddrBase: {DRAMBase, ROMBase},
-        ExecuteRegionLength: {DRAMCachedLength, ROMLength},
+        NrExecuteRegionRules: 2 + (DRAMHighCachedLength != 0),
+        ExecuteRegionAddrBase: {DRAMHighBase, DRAMBase, ROMBase},
+        ExecuteRegionLength: {DRAMHighCachedLength, DRAMCachedLength, ROMLength},
         // cached region
-        NrCachedRegionRules:
-        1,
-        CachedRegionAddrBase: {DRAMBase},
-        CachedRegionLength: {DRAMCachedLength},
+        NrCachedRegionRules: 1 + (DRAMHighCachedLength != 0),
+        CachedRegionAddrBase: {DRAMHighBase, DRAMBase},
+        CachedRegionLength: {DRAMHighCachedLength, DRAMCachedLength},
         //  cache config
         Axi64BitCompliant:
         1'b1,
@@ -352,22 +359,45 @@ module ariane_wrap #(
         DRAM   = 5
     } axi_slaves_t;
 
-    logic [0:0][NSLV-1:0] axi_xbar_valid_rule;
-
+    localparam int NRegions = HasHighDRAM ? 2 : 1;
+    logic [NRegions-1:0][NSLV-1:0] axi_xbar_valid_rule;
+    logic [NRegions-1:0][NSLV-1:0][DecodeAddrWidth-1:0] start_addr, end_addr;
+    assign start_addr[0] = {
+            DRAMBase[DecodeAddrWidth-1:0],
+            SLMDDRBase[DecodeAddrWidth-1:0],
+            SLMBase[DecodeAddrWidth-1:0],
+            CLINTBase[DecodeAddrWidth-1:0],
+            APBBase[DecodeAddrWidth-1:0],
+            ROMBase[DecodeAddrWidth-1:0]
+        };
+    assign end_addr[0] = {
+            DRAMBase[DecodeAddrWidth-1:0] + DRAMLength[DecodeAddrWidth-1:0] - 1,
+            SLMDDRBase[DecodeAddrWidth-1:0] + SLMDDRLength[DecodeAddrWidth-1:0] - 1,
+            SLMBase[DecodeAddrWidth-1:0] + SLMLength[DecodeAddrWidth-1:0] - 1,
+            CLINTBase[DecodeAddrWidth-1:0] + CLINTLength[DecodeAddrWidth-1:0] - 1,
+            APBBase[DecodeAddrWidth-1:0] + APBLength[DecodeAddrWidth-1:0] - 1,
+            ROMBase[DecodeAddrWidth-1:0] + ROMLength[DecodeAddrWidth-1:0] - 1
+        };
     always_comb begin
-        axi_xbar_valid_rule[0]         = {NSLV{1'b1}};
-        axi_xbar_valid_rule[0][SLMDDR] = |SLMDDRLength[AXI_ADDR_WIDTH-1:0];
+        axi_xbar_valid_rule[0] = '1;
+        axi_xbar_valid_rule[0][SLMDDR] = |SLMDDRLength[DecodeAddrWidth-1:0];
+    end
+    if (HasHighDRAM) begin : gen_high_rule
+        // The Ariane node compares inclusive end addresses.
+        assign start_addr[1] = {DecodeAddrWidth'(DRAMHighBase), {((NSLV-1)*DecodeAddrWidth){1'b0}}};
+        assign end_addr[1] = {DecodeAddrWidth'(DRAMHighBase + DRAMHighLength - 1), {((NSLV-1)*DecodeAddrWidth){1'b0}}};
+        assign axi_xbar_valid_rule[1] = NSLV'(1) << DRAM;
     end
 
     AXI_BUS #(
-        .AXI_ADDR_WIDTH(AXI_ADDR_WIDTH),
+        .AXI_ADDR_WIDTH(DecodeAddrWidth),
         .AXI_DATA_WIDTH(AXI_DATA_WIDTH),
         .AXI_ID_WIDTH  (AXI_ID_WIDTH),
         .AXI_USER_WIDTH(AXI_USER_WIDTH)
     ) slave[NMST-1:0] ();
 
     AXI_BUS #(
-        .AXI_ADDR_WIDTH(AXI_ADDR_WIDTH),
+        .AXI_ADDR_WIDTH(DecodeAddrWidth),
         .AXI_DATA_WIDTH(AXI_DATA_WIDTH),
         .AXI_ID_WIDTH  (AXI_ID_WIDTH_SLV),
         .AXI_USER_WIDTH(AXI_USER_WIDTH)
@@ -385,8 +415,8 @@ module ariane_wrap #(
     axi_node_wrap_with_slices #(
         .NB_SLAVE          (NMST),
         .NB_MASTER         (NSLV),
-        .NB_REGION         (1),
-        .AXI_ADDR_WIDTH    (AXI_ADDR_WIDTH),
+        .NB_REGION         (NRegions),
+        .AXI_ADDR_WIDTH    (DecodeAddrWidth),
         .AXI_DATA_WIDTH    (AXI_DATA_WIDTH),
         .AXI_USER_WIDTH    (AXI_USER_WIDTH),
         .AXI_ID_WIDTH      (AXI_ID_WIDTH),
@@ -398,22 +428,8 @@ module ariane_wrap #(
         .test_en_i(1'b0),
         .slave(slave),
         .master(master),
-        .start_addr_i({
-            DRAMBase[AXI_ADDR_WIDTH-1:0],
-            SLMDDRBase[AXI_ADDR_WIDTH-1:0],
-            SLMBase[AXI_ADDR_WIDTH-1:0],
-            CLINTBase[AXI_ADDR_WIDTH-1:0],
-            APBBase[AXI_ADDR_WIDTH-1:0],
-            ROMBase[AXI_ADDR_WIDTH-1:0]
-        }),
-        .end_addr_i({
-            DRAMBase[AXI_ADDR_WIDTH-1:0] + DRAMLength[AXI_ADDR_WIDTH-1:0] - 1,
-            SLMDDRBase[AXI_ADDR_WIDTH-1:0] + SLMDDRLength[AXI_ADDR_WIDTH-1:0] - 1,
-            SLMBase[AXI_ADDR_WIDTH-1:0] + SLMLength[AXI_ADDR_WIDTH-1:0] - 1,
-            CLINTBase[AXI_ADDR_WIDTH-1:0] + CLINTLength[AXI_ADDR_WIDTH-1:0] - 1,
-            APBBase[AXI_ADDR_WIDTH-1:0] + APBLength[AXI_ADDR_WIDTH-1:0] - 1,
-            ROMBase[AXI_ADDR_WIDTH-1:0] + ROMLength[AXI_ADDR_WIDTH-1:0] - 1
-        }),
+        .start_addr_i(start_addr),
+        .end_addr_i(end_addr),
         .valid_rule_i(axi_xbar_valid_rule)
     );
 
@@ -511,7 +527,7 @@ module ariane_wrap #(
     // APB
     // ---------------
     axi2apb_64_32 #(
-        .AXI4_ADDRESS_WIDTH(AXI_ADDR_WIDTH),
+        .AXI4_ADDRESS_WIDTH(DecodeAddrWidth),
         .AXI4_RDATA_WIDTH  (AXI_DATA_WIDTH),
         .AXI4_WDATA_WIDTH  (AXI_DATA_WIDTH),
         .AXI4_ID_WIDTH     (AXI_ID_WIDTH_SLV),
@@ -583,14 +599,14 @@ module ariane_wrap #(
     // ---------------
     //    AW
     AXI_BUS #(
-        .AXI_ADDR_WIDTH(AXI_ADDR_WIDTH),
+        .AXI_ADDR_WIDTH(DecodeAddrWidth),
         .AXI_DATA_WIDTH(AXI_DATA_WIDTH),
         .AXI_ID_WIDTH  (AXI_ID_WIDTH_SLV),
         .AXI_USER_WIDTH(AXI_USER_WIDTH)
     ) clint ();
 
     axi_riscv_atomics_wrap #(
-        .AXI_ADDR_WIDTH ( AXI_ADDR_WIDTH   ),
+        .AXI_ADDR_WIDTH ( DecodeAddrWidth   ),
         .AXI_DATA_WIDTH ( AXI_DATA_WIDTH   ),
         .AXI_ID_WIDTH   ( AXI_ID_WIDTH_SLV ),
         .AXI_USER_WIDTH ( AXI_USER_WIDTH   ),
@@ -767,7 +783,7 @@ module ariane_wrap #(
     // Memory
     // ---------------
     AXI_BUS #(
-        .AXI_ADDR_WIDTH(AXI_ADDR_WIDTH),
+        .AXI_ADDR_WIDTH(DecodeAddrWidth),
         .AXI_DATA_WIDTH(AXI_DATA_WIDTH),
         .AXI_ID_WIDTH  (AXI_ID_WIDTH_SLV),
         .AXI_USER_WIDTH(AXI_USER_WIDTH)
@@ -776,7 +792,7 @@ module ariane_wrap #(
     generate
         if (USE_SPANDEX) begin : axi_riscv_lrsc_gen
             axi_riscv_lrsc_wrap #(
-                .AXI_ADDR_WIDTH(AXI_ADDR_WIDTH),
+                .AXI_ADDR_WIDTH(DecodeAddrWidth),
                 .AXI_DATA_WIDTH(AXI_DATA_WIDTH),
                 .AXI_ID_WIDTH  (AXI_ID_WIDTH_SLV),
                 .AXI_USER_WIDTH(AXI_USER_WIDTH)
@@ -789,7 +805,7 @@ module ariane_wrap #(
         end // block: axi_riscv_lrsc_gen
      else begin : axi_riscv_atomics_gen
             axi_riscv_atomics_wrap #(
-                .AXI_ADDR_WIDTH ( AXI_ADDR_WIDTH   ),
+                .AXI_ADDR_WIDTH ( DecodeAddrWidth   ),
                 .AXI_DATA_WIDTH ( AXI_DATA_WIDTH   ),
                 .AXI_ID_WIDTH   ( AXI_ID_WIDTH_SLV ),
                 .AXI_USER_WIDTH ( AXI_USER_WIDTH   ),

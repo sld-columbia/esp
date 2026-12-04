@@ -61,6 +61,8 @@ typedef enum logic [4:0] {
 } req_type;
 
 typedef enum logic [4:0] {
+    DMA_FENCE_REQ = 5'b00100,
+    DMA_FENCE_ACK = 5'b00101,
     DMA_TO_DEV    = 5'b11001,
     DMA_FROM_DEV  = 5'b11010,
     REQ_DMA_READ  = 5'b11110,

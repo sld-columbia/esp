@@ -25,6 +25,7 @@
 -------------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
 use work.stdlib.all;
 use work.grethpkg.all;
 
@@ -175,7 +176,7 @@ begin
     rmsto.grant    <= rgrant;
     ahbmo.htrans   <= htrans;
     ahbmo.hbusreq  <= hbusreq;
-    ahbmo.haddr	   <= haddr;
+    ahbmo.haddr	   <= std_logic_vector(resize(unsigned(haddr), ahbmo.haddr'length));
     ahbmo.hwrite   <= hwrite;
     ahbmo.hwdata   <= hwdata;
   end process;

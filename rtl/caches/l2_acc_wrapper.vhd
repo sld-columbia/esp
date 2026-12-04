@@ -676,6 +676,8 @@ begin  -- architecture rtl of l2_acc_wrapper
           acc_done_l2_valid <= '1';
           if acc_done_l2_ready = '0' then
             acc_done_next <= valid_acc_done;
+          else
+            acc_done_next <= idle;
           end if;
         end if;
 
@@ -818,6 +820,7 @@ begin  -- architecture rtl of l2_acc_wrapper
                          rd_rsp_valid, rd_rsp_data_line)
 
     variable reg : req_acc_reg_type;
+    variable last_word : boolean;
 
   begin
 
@@ -936,14 +939,15 @@ begin  -- architecture rtl of l2_acc_wrapper
 
         dma_rcv_valid <= '1';
 
+        -- The receiver can inspect the preamble before accepting the flit.
+        last_word := reg.cnt = reg.msw and unsigned(reg.length) = 0;
+        dma_rcv_data <= PREAMBLE_BODY & read_dma_noc_word(reg.line, reg.cnt);
+        if last_word then
+          dma_rcv_data(DMA_NOC_FLIT_SIZE - 1 downto DMA_NOC_FLIT_SIZE - PREAMBLE_WIDTH) <= PREAMBLE_TAIL;
+        end if;
+
         if dma_rcv_ready = '1' then
-
-          dma_rcv_data <= PREAMBLE_BODY &
-                          read_dma_noc_word(reg.line, reg.cnt);
-
-          if reg.cnt = reg.msw and to_integer(unsigned(reg.length)) = 0 then
-
-            dma_rcv_data(DMA_NOC_FLIT_SIZE - 1 downto DMA_NOC_FLIT_SIZE - PREAMBLE_WIDTH) <= PREAMBLE_TAIL;
+          if last_word then
 
             reg.state := idle;
 

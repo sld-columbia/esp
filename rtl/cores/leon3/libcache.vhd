@@ -196,6 +196,7 @@ package libcache is
   type ctxdatatype is array (0 to 3) of ctxword;
 
   type icram_in_type is record
+     fill_idle     : std_ulogic; -- no older memory fill in this controller
      address       : std_logic_vector(19 downto 0);
      tag           : cdatatype;
      twrite        : std_logic_vector(0 to 3);
@@ -222,6 +223,7 @@ package libcache is
   end record;
 
   type dcram_in_type is record
+     fill_idle     : std_ulogic; -- no older memory fill in this controller
      address       : std_logic_vector(19 downto 0);
      tag           : cdatatype; --std_logic_vector(31  downto 0);
      ptag          : cdatatype; --std_logic_vector(31  downto 0);

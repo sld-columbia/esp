@@ -26,6 +26,7 @@
 ------------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
 use work.stdlib.all;
 use work.esp_global.all;
 use work.amba.all;
@@ -165,6 +166,7 @@ architecture rtl of greth is
   signal ewritel      : std_ulogic;
   signal ewaddressm   : std_logic_vector(15 downto 0);
   signal ewaddressl   : std_logic_vector(15 downto 0);
+  signal mac_addr, edcl_addr : std_logic_vector(31 downto 0);
   signal ewdata       : std_logic_vector(31 downto 0);
   signal erdata       : std_logic_vector(31 downto 0);
   signal lmdio_oe     : std_ulogic;
@@ -176,6 +178,9 @@ architecture rtl of greth is
 
 begin
 
+
+  ahbmo.haddr  <= std_logic_vector(resize(unsigned(mac_addr), ahbmo.haddr'length));
+  eahbmo.haddr <= std_logic_vector(resize(unsigned(edcl_addr), eahbmo.haddr'length));
 
   ethc0: grethc 
     generic map(
@@ -218,7 +223,7 @@ begin
       hbusreq        => ahbmo.hbusreq,
       hlock          => ahbmo.hlock,
       htrans         => ahbmo.htrans,
-      haddr          => ahbmo.haddr(31 downto 0),
+      haddr          => mac_addr,
       hwrite         => ahbmo.hwrite,
       hsize          => ahbmo.hsize,
       hburst         => ahbmo.hburst,
@@ -233,7 +238,7 @@ begin
       ehbusreq       => eahbmo.hbusreq,
       ehlock         => eahbmo.hlock,
       ehtrans        => eahbmo.htrans,
-      ehaddr         => eahbmo.haddr(31 downto 0),
+      ehaddr         => edcl_addr,
       ehwrite        => eahbmo.hwrite,
       ehsize         => eahbmo.hsize,
       ehburst        => eahbmo.hburst,

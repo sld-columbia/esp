@@ -196,6 +196,10 @@ package nocpackage is
   constant RSP_EDATA    : noc_msg_type := "11001";  --Cache Line (Exclusive)
   constant RSP_INV_ACK  : noc_msg_type := "11010";  --Invalidation Acknowledge
   -- [LLC|Non]-Coherent DMA request plane 6 and response plane 4
+  -- One terminal marker/reply per written DDR home on the native DMA plane.
+  -- Both use PREAMBLE_1FLIT; the ACK reserved field bit 0 reports failure.
+  constant DMA_FENCE_REQ : noc_msg_type := "00100";
+  constant DMA_FENCE_ACK : noc_msg_type := "00101";
   constant DMA_TO_DEV    : noc_msg_type := "11001";
   constant DMA_FROM_DEV  : noc_msg_type := "11010";
   -- constant RSP_DATA_DMA  : noc_msg_type := "11011";  --CacheLine (DMA)
@@ -251,6 +255,78 @@ package nocpackage is
     );
 
   type tile_mem_info_vector is array (natural range <>) of tile_mem_info;
+
+  -----------------------------------------------------------------------------
+  -- Full-address memory destination selection (GLOB_PHYS_ADDR_BITS > 32).
+  -- Callers keep their legacy 12-bit BAR match when GLOB_PHYS_ADDR_BITS = 32
+  -- and call these helpers only for wider system addresses.
+  -----------------------------------------------------------------------------
+  type noc_mem_route_t is record
+    valid : boolean;                    -- false: no memory owns the range
+    x     : local_yx;
+    y     : local_yx;
+  end record noc_mem_route_t;
+
+  -- Inclusive byte range touched by an AXI burst. valid is false when the
+  -- burst is malformed/unsupported or the range wraps past the address space.
+  type noc_axi_envelope_t is record
+    valid : boolean;
+    first : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+    last  : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+  end record noc_axi_envelope_t;
+
+  -- beats is the beat count (AxLEN + 1, 1 to 256).
+  function noc_axi_envelope (
+    addr  : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+    beats : std_logic_vector(8 downto 0);
+    size  : std_logic_vector(2 downto 0);
+    burst : std_logic_vector(1 downto 0))
+    return noc_axi_envelope_t;
+
+  -- True when the inclusive range lies entirely below 4 GiB.
+  function noc_low_range (
+    address      : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+    last_address : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0))
+    return boolean;
+
+  -- Select the memory tile owning the inclusive range [address, last_address].
+  -- mem_info(0 to ddr_num - 1) are the DDR tiles indexed by
+  -- DRAM_REGIONS(i).memory_id; the remaining entries up to mem_num - 1 are
+  -- low-mapped (SLM) and are matched with their 32-bit BAR on bits 31:20.
+  -- ddr_num = 0 describes an SLM-only list (e.g. tile_slm_list): a range that
+  -- touches any DRAM region is then never accepted. There is no default
+  -- destination: a range owned by no entry returns valid = false.
+  function noc_mem_route (
+    mem_info     : tile_mem_info_vector;
+    mem_num      : integer;
+    ddr_num      : integer;
+    address      : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+    last_address : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0))
+    return noc_mem_route_t;
+
+  -- Address <-> flit payload conversion. width is the payload width of the
+  -- plane (flit size minus PREAMBLE_WIDTH), so preamble bits are never part
+  -- of the copy.
+  -- True when every address bit at or above width is zero, i.e. the address
+  -- can be carried by a width-bit payload without loss. Check this before
+  -- narrowing with noc_addr_to_payload.
+  function noc_addr_fits (
+    address : std_logic_vector;
+    width   : integer)
+    return boolean;
+
+  -- Unsigned resize of an address to a width-bit payload (zero-extends, or
+  -- drops the bits noc_addr_fits has shown to be zero).
+  function noc_addr_to_payload (
+    address : std_logic_vector;
+    width   : integer)
+    return std_logic_vector;
+
+  -- Unsigned resize of a flit payload (preamble already stripped by the
+  -- caller) to a full system address.
+  function noc_payload_to_addr (
+    payload : std_logic_vector)
+    return std_logic_vector;
 
   -- Components
   component fifo0
@@ -631,6 +707,225 @@ package nocpackage is
 end nocpackage;
 
 package body nocpackage is
+
+  function noc_axi_envelope (
+    addr  : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+    beats : std_logic_vector(8 downto 0);
+    size  : std_logic_vector(2 downto 0);
+    burst : std_logic_vector(1 downto 0))
+    return noc_axi_envelope_t is
+    use ieee.numeric_std.all;
+    constant W          : integer := GLOB_PHYS_ADDR_BITS;
+    variable env        : noc_axi_envelope_t;
+    variable size_log2  : integer range 0 to 7;
+    variable nbeats     : integer range 0 to 511;
+    -- One guard bit above the address detects wrap past the address space.
+    variable aligned    : unsigned(W downto 0);
+    variable total      : unsigned(W downto 0);
+    variable first_byte : unsigned(W downto 0);
+    variable last_byte  : unsigned(W downto 0);
+  begin
+    env.valid := false;
+    env.first := addr;
+    env.last  := addr;
+
+    size_log2 := to_integer(unsigned(size));
+    nbeats    := to_integer(unsigned(beats));
+    if nbeats < 1 or nbeats > 256 then
+      return env;
+    end if;
+    -- A transfer cannot be wider than the data bus.
+    if 8 * (2 ** size_log2) > ARCH_BITS then
+      return env;
+    end if;
+
+    first_byte := '0' & unsigned(addr);
+    aligned    := first_byte;
+    for i in 0 to 6 loop
+      if i < size_log2 then
+        aligned(i) := '0';
+      end if;
+    end loop;
+    total := shift_left(to_unsigned(nbeats, W + 1), size_log2);
+
+    case burst is
+      when "00" =>                      -- FIXED
+        -- The memory-side proxies walk the address linearly, so a multi-beat
+        -- FIXED burst would touch bytes outside its single window.
+        if nbeats /= 1 then
+          return env;
+        end if;
+        last_byte := aligned + shift_left(to_unsigned(1, W + 1), size_log2) - 1;
+      when "01" =>                      -- INCR
+        last_byte := aligned + total - 1;
+      when "10" =>                      -- WRAP
+        if (nbeats /= 2 and nbeats /= 4 and nbeats /= 8 and nbeats /= 16)
+          or first_byte /= aligned then
+          return env;
+        end if;
+        -- The memory-side proxies walk linearly from the start address. That
+        -- only matches WRAP semantics when the burst starts at the base of
+        -- its wrap container (it then never wraps); reject every other WRAP.
+        if (aligned and (total - 1)) /= 0 then
+          return env;
+        end if;
+        last_byte := aligned + total - 1;
+      when others =>                    -- reserved
+        return env;
+    end case;
+
+    if last_byte(W) = '1' then
+      return env;
+    end if;
+    -- AXI bursts must not cross a 4 KiB boundary.
+    if aligned(W downto 12) /= last_byte(W downto 12) then
+      return env;
+    end if;
+
+    env.valid := true;
+    env.first := std_logic_vector(first_byte(W - 1 downto 0));
+    env.last  := std_logic_vector(last_byte(W - 1 downto 0));
+    return env;
+  end function noc_axi_envelope;
+
+  function noc_low_range (
+    address      : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+    last_address : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0))
+    return boolean is
+    use ieee.numeric_std.all;
+    constant W : integer := GLOB_PHYS_ADDR_BITS;
+  begin
+    if W <= 32 then
+      return true;
+    end if;
+    return unsigned(address(W - 1 downto 32)) = 0
+      and unsigned(last_address(W - 1 downto 32)) = 0
+      and unsigned(last_address) >= unsigned(address);
+  end function noc_low_range;
+
+  function noc_mem_route (
+    mem_info     : tile_mem_info_vector;
+    mem_num      : integer;
+    ddr_num      : integer;
+    address      : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+    last_address : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0))
+    return noc_mem_route_t is
+    use ieee.numeric_std.all;
+    variable route  : noc_mem_route_t;
+    variable num    : integer;
+    variable ddr_n  : integer;
+    variable region : integer;
+    variable idx    : integer;
+  begin
+    route.valid := false;
+    route.x     := (others => '0');
+    route.y     := (others => '0');
+
+    num := mem_num;
+    if num > mem_info'length then
+      num := mem_info'length;
+    end if;
+    if num <= 0 then
+      return route;
+    end if;
+    route.x := mem_info(mem_info'low).x;
+    route.y := mem_info(mem_info'low).y;
+
+    ddr_n := ddr_num;
+    if ddr_n > num then
+      ddr_n := num;
+    end if;
+    if ddr_n < 0 then
+      ddr_n := 0;
+    end if;
+
+    -- DDR: the whole range must sit inside one generated DRAM region.
+    region := dram_region_index(address, last_address);
+    if region >= 0 then
+      for i in DRAM_REGIONS'range loop
+        if i = region and DRAM_REGIONS(i).memory_id < ddr_n then
+          idx         := mem_info'low + DRAM_REGIONS(i).memory_id;
+          route.valid := true;
+          route.x     := mem_info(idx).x;
+          route.y     := mem_info(idx).y;
+        end if;
+      end loop;
+      return route;
+    end if;
+
+    -- A range that overlaps a DRAM region without being contained in it is
+    -- never handed to a low (SLM) entry.
+    for i in DRAM_REGIONS'range loop
+      if unsigned(address) <= unsigned(DRAM_REGIONS(i).last_byte) and
+        unsigned(last_address) >= unsigned(DRAM_REGIONS(i).system_base) then
+        return route;
+      end if;
+    end loop;
+
+    -- Everything else is mapped below 4 GiB with 32-bit BARs.
+    if not noc_low_range(address, last_address) then
+      return route;
+    end if;
+
+    for i in ddr_n to num - 1 loop
+      idx := mem_info'low + i;
+      if ((address(31 downto 20) xor conv_std_logic_vector(mem_info(idx).haddr, 12))
+          and conv_std_logic_vector(mem_info(idx).hmask, 12)) = X"000" and
+        ((last_address(31 downto 20) xor conv_std_logic_vector(mem_info(idx).haddr, 12))
+         and conv_std_logic_vector(mem_info(idx).hmask, 12)) = X"000" then
+        route.valid := true;
+        route.x     := mem_info(idx).x;
+        route.y     := mem_info(idx).y;
+      end if;
+    end loop;
+
+    return route;
+  end function noc_mem_route;
+
+  function noc_addr_fits (
+    address : std_logic_vector;
+    width   : integer)
+    return boolean is
+    alias a : std_logic_vector(address'length - 1 downto 0) is address;
+  begin
+    for i in a'range loop
+      if i >= width and a(i) /= '0' then
+        return false;
+      end if;
+    end loop;
+    return true;
+  end function noc_addr_fits;
+
+  function noc_addr_to_payload (
+    address : std_logic_vector;
+    width   : integer)
+    return std_logic_vector is
+    alias a      : std_logic_vector(address'length - 1 downto 0) is address;
+    variable ret : std_logic_vector(width - 1 downto 0);
+  begin
+    ret := (others => '0');
+    for i in ret'range loop
+      if i < a'length then
+        ret(i) := a(i);
+      end if;
+    end loop;
+    return ret;
+  end function noc_addr_to_payload;
+
+  function noc_payload_to_addr (
+    payload : std_logic_vector)
+    return std_logic_vector is
+    alias p      : std_logic_vector(payload'length - 1 downto 0) is payload;
+    variable ret : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+  begin
+    ret := (others => '0');
+    for i in ret'range loop
+      if i < p'length then
+        ret(i) := p(i);
+      end if;
+    end loop;
+    return ret;
+  end function noc_payload_to_addr;
 
   function ncpu_log(
     ncpu : integer)

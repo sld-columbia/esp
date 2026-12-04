@@ -10,6 +10,7 @@ techmap/maps/allmem.vhd
 techmap/maps/allpll.vhd
 techmap/maps/allmul.vhd
 sockets/bus/amba.vhd
+sockets/bus/axi_ddr_address.vhd
 sockets/bus/devices.vhd
 cores/leon3/sparc.vhd
 misc/misc.vhd

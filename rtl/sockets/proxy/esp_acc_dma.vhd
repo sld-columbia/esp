@@ -60,7 +60,8 @@ entity esp_acc_dma is
     exp_registers      : integer range 0 to 1                 := 0;  -- Not implemented
     scatter_gather     : integer range 0 to 1                 := 1;
     has_l2             : integer range 0 to 1                 := 1;
-    tlb_entries        : integer                              := 256);
+    tlb_entries        : integer                              := 256;
+    native_dma_fence   : integer := CFG_CACHE_DMA_FENCE);
   port (
     rst           : in  std_ulogic;
     clk           : in  std_ulogic;
@@ -187,17 +188,27 @@ architecture rtl of esp_acc_dma is
     return dout;
   end fix_endian;
 
+  constant WIDE_SG : boolean := GLOB_PHYS_ADDR_BITS > 32 and scatter_gather /= 0;
+
   -- Register bank
   signal bankreg   : bank_type(0 to MAXREGNUM - 1);
   signal bankin    : bank_type(0 to MAXREGNUM - 1);
   signal sample    : std_logic_vector(0 to MAXREGNUM - 1);
   signal readdata  : std_logic_vector(31 downto 0);
 
+  -- Wide SG ABI: write PT high then low while idle. Low commits and consumes
+  -- the high staging register, so a subsequent low-only write zero-extends.
+  -- Command writes discard any unconsumed high, and high reads return staging.
+  signal pt_segment_last : std_logic_vector(31 downto 0);
+  signal pt_committed_hi : std_logic_vector(31 downto 0);
+  signal pt_idle, invalidate_tlb, packet_fault, translation_fault : std_ulogic;
+
   -- Coherence
   signal coherence : integer range 0 to ACC_COH_FULL;
   signal coherence_tmp : integer range 0 to ACC_COH_FULL;
 
   -- P2P
+  signal tlb_src_is_p2p, tlb_dst_is_p2p : std_ulogic;
   signal p2p_src_index_r      : integer range 0 to 2;
   signal p2p_src_index_inc    : std_ulogic;
   signal p2p_dst_y            : local_yx;
@@ -241,7 +252,15 @@ architecture rtl of esp_acc_dma is
   type dma_fsm is (idle, request_header, request_address, request_length,
                    request_data, reply_header, reply_data, config,
                    send_header, rd_handshake, wr_handshake, wait_req_p2p,
-                   running, reset, wait_for_completion, wait_flush_done, fully_coherent_request, receive_p2p_length);
+                   running, reset, wait_for_completion, wait_flush_done, clear_flush, fully_coherent_request, receive_p2p_length, pt_continue, drain_bad_pt, fault_flush, report_fault,
+                   fence_send, fence_reply, fence_finish);
+  type fence_action_type is (finish_command, fail_command, clear_command);
+  signal fence_action, next_fence_action : fence_action_type;
+  signal fence_start, fence_retire, fence_reply_error : std_ulogic;
+  signal fence_failed : std_ulogic;
+  signal written_homes : std_logic_vector(mem_info'range);
+  signal fence_home : integer range mem_info'low to mem_info'high;
+
   signal acc_rst_next : std_ulogic;
   signal dma_state, dma_next : dma_fsm;
   signal status : std_logic_vector(31 downto 0);
@@ -373,6 +392,9 @@ architecture rtl of esp_acc_dma is
 
 begin  -- rtl
 
+  assert not WIDE_SG or ARCH_BITS=64
+    report "wide SG descriptor format requires 8-byte RV64 entries" severity failure;
+
   read_length <= rd_length;
 
   -----------------------------------------------------------------------------
@@ -387,6 +409,13 @@ begin  -- rtl
   -----------------------------------------------------------------------------
   -- TLB
   -----------------------------------------------------------------------------
+
+  -- The TLB samples its first pipeline stage on the incoming request edge.
+  -- The DMA packet builder latches its P2P flags on that same edge.
+  tlb_src_is_p2p <= '1' when WIDE_SG and rd_request = '1' and unsigned(rd_source) /= 0 else
+                    bankreg(P2P_REG)(P2P_BIT_SRC_IS_P2P) when WIDE_SG and rd_request = '1' else p2p_load;
+  tlb_dst_is_p2p <= '1' when WIDE_SG and wr_request = '1' and unsigned(wr_ndests) /= 0 else
+                    bankreg(P2P_REG)(P2P_BIT_DST_IS_P2P) when WIDE_SG and wr_request = '1' else p2p_store;
 
   tlb_gen: if tlb_entries /= 0 generate
     esp_acc_tlb_1 : esp_acc_tlb
@@ -404,8 +433,9 @@ begin  -- rtl
         wr_request           => wr_request,
         wr_index             => wr_index,
         wr_length            => wr_length,
-        src_is_p2p           => p2p_load,
-        dst_is_p2p           => p2p_store,
+        src_is_p2p           => tlb_src_is_p2p,
+        dst_is_p2p           => tlb_dst_is_p2p,
+        translation_fault    => translation_fault,
         dma_tran_start       => dma_tran_start,
         dma_tran_header_sent => dma_tran_header_sent,
         dma_tran_done        => dma_tran_done,
@@ -423,6 +453,7 @@ begin  -- rtl
 
 
   no_tlb_gen: if tlb_entries = 0 generate
+    translation_fault <= '0';
     -- No DMA transaction can occur
     dma_tran_start <= '0';
     pending_dma_write <= '0';
@@ -444,7 +475,7 @@ begin  -- rtl
                                    dma_snd_wrreq_int, dma_snd_data_in_int, dma_snd_full,
                                    llc_coherent_dma_rcv_data_out, llc_coherent_dma_rcv_empty,
                                    llc_coherent_dma_snd_full, p2p_req_rcv_rdreq,
-                                   p2p_rsp_snd_wrreq, p2p_rsp_snd_data_in, coherence_tmp) is
+                                   p2p_rsp_snd_wrreq, p2p_rsp_snd_data_in, coherence_tmp, coherence) is
   begin  -- process coherence_model_select
 
     if CFG_LLC_ENABLE = 0 then
@@ -502,12 +533,16 @@ begin  -- rtl
   p2p_mcast_packet_size <= to_integer(unsigned(bankreg(MCAST_REG)(MCAST_BIT_PACKET_SIZE + MCAST_WIDTH_PACKET_SIZE - 1 downto MCAST_BIT_PACKET_SIZE)));
   p2p_mcast_depth <= conv_std_logic_vector(p2p_mcast_packet_size, 4);
 
-  make_packet: process (bankreg, pending_dma_write, tlb_empty, dma_address, dma_length,
+  make_packet: process (bankreg, pending_dma_write, tlb_empty, dma_address, dma_length, tlb_count,
                         p2p_src_index_r, p2p_dst_arr_y, p2p_dst_arr_x, p2p_dst_y, p2p_dst_x,
-                        coherence, local_y, local_x, dma_tran_done, source_r)
+                        coherence, local_y, local_x, dma_tran_done, source_r, pt_committed_hi, p2p_store, p2p_load, p2p_mcast_ndests)
     variable msg_type : noc_msg_type;
     variable header_v : dma_noc_flit_type;
     variable tmp : std_logic_vector(63 downto 0);
+    variable first_byte, last_byte : unsigned(64 downto 0);
+    variable byte_count : unsigned(34 downto 0);
+    variable home : integer;
+
     variable address : addr_t;
     variable offset : std_logic_vector(WPF_BITS - 1 downto 0);
     variable length : std_logic_vector(31 downto 0);
@@ -518,20 +553,28 @@ begin  -- rtl
     variable p2p_header_v : dma_noc_flit_type;
   begin  -- process make_packet
 
+    packet_fault <= '0';
+    byte_count := resize(unsigned(dma_length), byte_count'length);
+    tmp := (others => '0');
     is_p2p := '0';
     len_tmp := (others => '0');
     offset := (others => '0');
 
     if tlb_empty = '1' then
       -- fetch page table
-      if GLOB_PHYS_ADDR_BITS > 32 then
-        tmp(63 downto 32) := bankreg(PT_ADDRESS_EXTENDED_REG);
-      else
-        tmp(63 downto 32) := (others => '0');
-      end if;
       tmp(31 downto 0) := bankreg(PT_ADDRESS_REG);
-      address := tmp(GLOB_PHYS_ADDR_BITS - 1 downto 0);
       length := bankreg(PT_NCHUNK_REG);
+      if WIDE_SG then
+        tmp(63 downto 32) := pt_committed_hi;
+        first_byte := resize(unsigned(tmp), first_byte'length) +
+                      shift_left(resize(unsigned(tlb_count), first_byte'length), 3);
+        byte_count := shift_left(resize(unsigned(length) - unsigned(tlb_count), byte_count'length), 3);
+        byte_count := dram_segment_bytes(first_byte, byte_count);
+        length := std_logic_vector(resize(shift_right(byte_count, 3), length'length));
+        address := std_logic_vector(first_byte(GLOB_PHYS_ADDR_BITS - 1 downto 0));
+      else
+        address := tmp(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+      end if;
       if coherence = ACC_COH_LLC or coherence = ACC_COH_RECALL then
         msg_type := REQ_DMA_READ;
       else
@@ -569,7 +612,27 @@ begin  -- rtl
 
     mem_x := mem_info(0).x;
     mem_y := mem_info(0).y;
-    if mem_num /= 1 then
+    if WIDE_SG and is_p2p = '0' then
+      if tlb_empty = '1' then
+        if unsigned(bankreg(PT_NCHUNK_REG)) > tlb_entries or
+           unsigned(bankreg(PT_SHIFT_REG)) < log2(DMA_NOC_WIDTH / 8) or
+           unsigned(bankreg(PT_SHIFT_REG)) > 31 or tmp(2 downto 0) /= "000" then
+          packet_fault <= '1';
+        end if;
+      else
+        first_byte := resize(unsigned(address), first_byte'length);
+      end if;
+      last_byte := first_byte + resize(byte_count, last_byte'length) - 1;
+      home := dram_region_index(std_logic_vector(first_byte), std_logic_vector(last_byte));
+      if home < 0 or byte_count = 0 then
+        packet_fault <= '1';
+      elsif DRAM_REGIONS(home).memory_id >= mem_num then
+        packet_fault <= '1';
+      else
+        mem_x := mem_info(DRAM_REGIONS(home).memory_id).x;
+        mem_y := mem_info(DRAM_REGIONS(home).memory_id).y;
+      end if;
+    elsif mem_num /= 1 then
       for i in 0 to mem_num - 1 loop
         if ((address(31 downto 20) xor conv_std_logic_vector(mem_info(i).haddr, 12))
             and conv_std_logic_vector(mem_info(i).hmask, 12)) = X"000" then
@@ -630,6 +693,7 @@ begin  -- rtl
       size_r <= HSIZE_WORD;
       p2p_src_index_r <= 0;
       tlb_count <= (others => '0');
+      pt_segment_last <= (others => '0');
       word_count <= (others => '0');
       p2p_mcast_ndests <= 0;
       p2p_store <= '0';
@@ -637,6 +701,9 @@ begin  -- rtl
       source_r <= 0;
     elsif clk'event and clk = '1' then  -- rising clock edge
       if sample_flits = '1' then
+        if WIDE_SG and tlb_empty = '1' then
+          pt_segment_last <= tlb_count + payload_length(31 downto 0) - 1;
+        end if;
         header_r <= header;
         payload_address_r <= payload_address;
         payload_length_r <= payload_length;
@@ -742,25 +809,77 @@ begin  -- rtl
     end if;
   end process sample_acc_done;
 
+  -- A job can post many writes (including several regions mapped to one
+  -- DDR tile). Keep one bit per actual destination. P2P and FULL use their
+  -- own return paths. There is only one outstanding terminal marker.
+  select_fence_home: process(written_homes)
+  begin
+    fence_home <= mem_info'low;
+    for i in written_homes'reverse_range loop
+      if written_homes(i) = '1' then fence_home <= i; end if;
+    end loop;
+  end process;
+
+  track_writes: process(clk, rst)
+    variable msg : noc_msg_type;
+  begin
+    if rst = '0' then
+      written_homes <= (others => '0');
+      fence_failed <= '0';
+      fence_action <= finish_command;
+    elsif rising_edge(clk) then
+      if native_dma_fence /= 0 and dma_state = send_header and dma_snd_wrreq_int = '1' then
+        msg := get_msg_type(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & header_r);
+        if msg = DMA_FROM_DEV or msg = REQ_DMA_WRITE then
+          for i in mem_info'range loop
+            if i < mem_num and
+               mem_info(i).x = get_destination_x(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & header_r) and
+               mem_info(i).y = get_destination_y(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & header_r) then
+              written_homes(i) <= '1';
+            end if;
+          end loop;
+        end if;
+      end if;
+      if fence_start = '1' then
+        fence_action <= next_fence_action;
+        fence_failed <= '0';
+      elsif fence_retire = '1' then
+        written_homes(fence_home) <= '0';
+        fence_failed <= fence_failed or fence_reply_error;
+      end if;
+    end if;
+  end process;
+
   dma_roundtrip: process (dma_state, rst, burst_count, p2p_count, word_count,
-                          tlb_count, rd_request, bufdin_ready, wr_request, bufdout_valid, bufdout_data,
+                          tlb_count, pt_segment_last, rd_request, bufdin_ready, wr_request, bufdout_valid, bufdout_data,
                           bankreg, pending_acc_done, dma_snd_full_int, dma_rcv_empty_int,
                           dma_rcv_data_out_int, header_r, payload_address_r, payload_length_r,
                           dma_tran_start, tlb_empty, pending_dma_write, pending_dma_read,
                           coherent_dma_ready, size_r, coherence, p2p_req_rcv_empty, p2p_req_rcv_data_out,
                           p2p_rsp_snd_full, acc_flush_done, read_length, rcv_p2p_length,
-                          skip_wait_p2p_req, p2p_header_r)
+                          skip_wait_p2p_req, p2p_header_r, translation_fault, packet_fault, p2p_load, p2p_store,
+                          p2p_mcast_packet, p2p_mcast_depth, count_n_dest, p2p_mcast_ndests, burst_count_mcast, written_homes,
+                          local_y, local_x, fence_action, fence_failed, fence_home)
     variable payload_data : dma_noc_flit_type;
     variable preamble : noc_preamble_type;
     variable msg : noc_msg_type;
     variable len : std_logic_vector(31 downto 0);
     variable tlb_wr_address_next : std_logic_vector(31 downto 0);
     variable word_count_int : integer;
+    variable entry_word : std_logic_vector(ARCH_BITS - 1 downto 0);
+    variable fence_flit : dma_noc_flit_type;
+    variable reply_reserved : reserved_field_type;
+    variable last_entry, last_in_segment, end_flit : boolean;
     variable continue_p2p : std_ulogic;
     variable p2p_length_v : std_logic_vector(31 downto 0);
   begin  -- process dma_roundtrip
 
     dma_next <= dma_state;
+    next_fence_action <= finish_command;
+    fence_start <= '0';
+    fence_retire <= '0';
+    fence_reply_error <= '0';
+    invalidate_tlb <= '0';
     sample_flits <= '0';
     increment_burst_count <= '0';
     clear_burst_count <= '0';
@@ -845,7 +964,7 @@ begin  -- rtl
     burst <= '0';
 
     case dma_state is
-      when idle =>
+      when idle | pt_continue =>
         -- When TLB is empty, we need to fetch the page table. We wait for the
         -- command, because the driver should write all PT_* registers. This
         -- check could be done in hardware with multiple flags.
@@ -853,7 +972,7 @@ begin  -- rtl
         -- FSM returns to idle, the status register is set to zero.
         continue_p2p :='0';
         clear_acc_done <= '1';
-        if bankreg(CMD_REG)(CMD_BIT_START) = '1' and tlb_empty = '1' and scatter_gather /= 0 then
+        if (bankreg(CMD_REG)(CMD_BIT_START) = '1' or dma_state = pt_continue) and tlb_empty = '1' and scatter_gather /= 0 then
           sample_flits <= '1';
           if DMA_NOC_WIDTH > ARCH_BITS and (coherence = ACC_COH_LLC or coherence = ACC_COH_RECALL) then
             set_word_count <= '1';
@@ -862,6 +981,10 @@ begin  -- rtl
             dma_next <= send_header;
           else
             dma_next <= fully_coherent_request;
+          end if;
+          if WIDE_SG and packet_fault = '1' then
+            sample_flits <= '0';
+            dma_next <= report_fault;
           end if;
         elsif bankreg(CMD_REG)(CMD_BIT_START) = '1' and (tlb_empty = '0' or scatter_gather = 0) then
           dma_next <= config;
@@ -911,11 +1034,23 @@ begin  -- rtl
             end if;
           end if;
         elsif bankreg(CMD_REG)(CMD_BIT_LAST downto 0) = zero(CMD_BIT_LAST downto 0) then
-          dma_next <= reset;
+          if native_dma_fence /= 0 and coherence = ACC_COH_FULL then
+            flush <= '1';
+            dma_next <= clear_flush;
+          elsif orv(written_homes) = '1' then
+            next_fence_action <= clear_command;
+            fence_start <= '1';
+            dma_next <= fence_send;
+          else
+            dma_next <= reset;
+          end if;
         elsif pending_acc_done = '1' then
           if coherence = ACC_COH_FULL then
             flush <= '1';
             dma_next <= wait_flush_done;
+          elsif orv(written_homes) = '1' then
+            fence_start <= '1';
+            dma_next <= fence_send;
           else
             status <= (others => '0');
             status(STATUS_BIT_DONE) <= '1';
@@ -936,9 +1071,89 @@ begin  -- rtl
           dma_next <= wr_handshake;
         end if;
 
-      when wait_flush_done =>
+      when clear_flush =>
         if acc_flush_done = '1' then
+          dma_next <= reset;
+        end if;
+
+      when wait_flush_done =>
+        if native_dma_fence /= 0 and bankreg(CMD_REG)(CMD_BIT_START) = '0' then
+          if acc_flush_done = '1' then
+            dma_next <= reset;
+          else
+            dma_next <= clear_flush;
+          end if;
+        elsif acc_flush_done = '1' then
           status <= (others => '0');
+          status(STATUS_BIT_DONE) <= '1';
+          sample_status <= '1';
+          dma_next <= wait_for_completion;
+        end if;
+
+      when drain_bad_pt =>
+        -- The sender owns this packet until its tail is accepted.
+        if dma_rcv_empty_int = '0' then
+          dma_rcv_rdreq_int <= '1';
+          if preamble = PREAMBLE_TAIL or preamble = PREAMBLE_1FLIT then
+            dma_next <= report_fault;
+          end if;
+        end if;
+
+      when fault_flush =>
+        if acc_flush_done = '1' then
+          dma_next <= report_fault;
+        end if;
+
+      when report_fault =>
+        -- Earlier completed segments remain visible; a failing segment is
+        -- never issued. ERR means software must discard partial job output.
+        invalidate_tlb <= '1';
+        clear_tlb_count <= '1';
+        clear_burst_count <= '1';
+        clear_word_count <= '1';
+        clear_acc_done <= '1';
+        if orv(written_homes) = '1' then
+          next_fence_action <= fail_command;
+          fence_start <= '1';
+          dma_next <= fence_send;
+        else
+          status(STATUS_BIT_ERR) <= '1';
+          sample_status <= '1';
+          dma_next <= wait_for_completion;
+        end if;
+
+      when fence_send =>
+        fence_flit := create_header(DMA_NOC_FLIT_SIZE, local_y, local_x,
+            mem_info(fence_home).y, mem_info(fence_home).x, DMA_FENCE_REQ, X"00")(DMA_NOC_FLIT_SIZE-1 downto 0);
+        fence_flit(DMA_NOC_FLIT_SIZE-1 downto DMA_NOC_FLIT_SIZE-PREAMBLE_WIDTH) := PREAMBLE_1FLIT;
+        if dma_snd_full_int = '0' then
+          dma_snd_data_in_int <= fence_flit;
+          dma_snd_wrreq_int <= '1';
+          dma_next <= fence_reply;
+        end if;
+
+      when fence_reply =>
+        if dma_rcv_empty_int = '0' and preamble = PREAMBLE_1FLIT and
+           get_msg_type(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out_int) = DMA_FENCE_ACK and
+           get_origin_x(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out_int) = mem_info(fence_home).x and
+           get_origin_y(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out_int) = mem_info(fence_home).y and
+           get_destination_x(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out_int) = local_x and
+           get_destination_y(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out_int) = local_y then
+          reply_reserved := get_reserved_field(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out_int);
+          dma_rcv_rdreq_int <= '1';
+          fence_retire <= '1';
+          fence_reply_error <= reply_reserved(0);
+          dma_next <= fence_finish;
+        end if;
+
+      when fence_finish =>
+        if orv(written_homes) = '1' then
+          dma_next <= fence_send;
+        elsif fence_failed = '1' or fence_action = fail_command then
+          dma_next <= report_fault;
+        elsif fence_action = clear_command or bankreg(CMD_REG)(CMD_BIT_START) = '0' then
+          dma_next <= reset;
+        else
           status(STATUS_BIT_DONE) <= '1';
           sample_status <= '1';
           dma_next <= wait_for_completion;
@@ -1170,6 +1385,13 @@ begin  -- rtl
         if dma_rcv_empty_int = '0' then
           dma_rcv_rdreq_int <= '1';
           dma_next <= reply_data;
+          if WIDE_SG and tlb_empty = '1' and preamble /= PREAMBLE_HEADER then
+            if preamble = PREAMBLE_TAIL or preamble = PREAMBLE_1FLIT then
+              dma_next <= report_fault;
+            else
+              dma_next <= drain_bad_pt;
+            end if;
+          end if;
         end if;
 
       when reply_data =>
@@ -1179,16 +1401,39 @@ begin  -- rtl
           tlb_write <= '1';
           increment_word_count <= '1';
           increment_tlb_count <= '1';
-          tlb_wr_data <= dma_rcv_data_out_int(word_count_int * ARCH_BITS + GLOB_PHYS_ADDR_BITS - 1 downto word_count_int * ARCH_BITS);
-          if word_count_int = WORDS_PER_FLIT - 1 or tlb_count = bankreg(PT_NCHUNK_REG) - 1 then
+          entry_word := dma_rcv_data_out_int((word_count_int + 1) * ARCH_BITS - 1 downto word_count_int * ARCH_BITS);
+          tlb_wr_data <= std_logic_vector(resize(unsigned(entry_word), GLOB_PHYS_ADDR_BITS));
+          last_entry := tlb_count = bankreg(PT_NCHUNK_REG) - 1;
+          last_in_segment := last_entry or (WIDE_SG and tlb_count = pt_segment_last);
+          end_flit := word_count_int = WORDS_PER_FLIT - 1 or last_in_segment;
+          if end_flit then
             dma_rcv_rdreq_int <= '1';
             increment_burst_count <= '1';
             clear_word_count <= '1';
-            if preamble = PREAMBLE_TAIL and tlb_count = bankreg(PT_NCHUNK_REG) - 1 then
+            if preamble = PREAMBLE_TAIL and last_in_segment then
               clear_burst_count <= '1';
-              clear_tlb_count <= '1';
-              tlb_valid <= '1';
-              dma_next <= idle;
+              if last_entry then
+                clear_tlb_count <= '1';
+                tlb_valid <= '1';
+                dma_next <= idle;
+              else
+                dma_next <= pt_continue;
+              end if;
+            end if;
+          end if;
+          if WIDE_SG then
+            if shift_right(unsigned(entry_word), GLOB_PHYS_ADDR_BITS) /= 0 or
+               entry_word(GLOB_BYTE_OFFSET_BITS - 1 downto 0) /= len_pad or
+               (preamble /= PREAMBLE_BODY and preamble /= PREAMBLE_TAIL) or
+               (end_flit and ((preamble = PREAMBLE_TAIL) /= last_in_segment)) then
+              tlb_write <= '0';
+              tlb_valid <= '0';
+              dma_rcv_rdreq_int <= '1';
+              if preamble = PREAMBLE_TAIL or preamble = PREAMBLE_1FLIT then
+                dma_next <= report_fault;
+              else
+                dma_next <= drain_bad_pt;
+              end if;
             end if;
           end if;
         elsif dma_rcv_empty_int = '0' then
@@ -1215,6 +1460,22 @@ begin  -- rtl
 
     end case;
 
+    -- Translation finishes before this FSM admits a memory request. Each
+    -- accelerator DMA request has a single active chunk at this interface.
+    if WIDE_SG and (dma_state = running or dma_state = rd_handshake or dma_state = wr_handshake) then
+      if translation_fault = '1' or (dma_tran_start = '1' and packet_fault = '1') then
+        sample_flits <= '0';
+        rd_grant <= '0';
+        wr_grant <= '0';
+        sample_status <= '0';
+        if coherence = ACC_COH_FULL then
+          flush <= '1';
+          dma_next <= fault_flush;
+        else
+          dma_next <= report_fault;
+        end if;
+      end if;
+    end if;
     skip_wait_p2p_req_in <= continue_p2p;
     rcv_p2p_length_in <= p2p_length_v;
 
@@ -1334,7 +1595,10 @@ begin  -- rtl
   end process drive_irq;
 
   -- rd/wr registers
-  process(apbi, bankreg)
+  -- Wait for the command-clear/reset sequence to finish before programming
+  -- the next configuration. STATUS=0 is visible as this FSM returns to idle.
+  pt_idle <= '1' when dma_state = idle and bankreg(CMD_REG)(CMD_BIT_START) = '0' else '0';
+  process(apbi, bankreg, pt_idle, invalidate_tlb)
     variable addr : integer range 0 to MAXREGNUM - 1;
   begin
     addr := conv_integer(apbi.paddr(8 downto 2));
@@ -1343,11 +1607,23 @@ begin  -- rtl
     sample <= (others => '0');
 
     -- Clear TLB when page table address is updated
-    tlb_clear <= '0';
+    tlb_clear <= invalidate_tlb;
 
     -- if apbi.paddr(7) = '0' then
       sample(addr) <= apbi.psel(pindex) and apbi.penable and apbi.pwrite;
-      if addr = PT_ADDRESS_REG then
+      if native_dma_fence /= 0 and addr = COHERENCE_REG then
+        sample(addr) <= apbi.psel(pindex) and apbi.penable and apbi.pwrite and pt_idle;
+      end if;
+      if WIDE_SG then
+        if addr = PT_ADDRESS_REG or addr = PT_NCHUNK_REG or addr = PT_SHIFT_REG or
+           addr = PT_ADDRESS_EXTENDED_REG or addr = COHERENCE_REG then
+          sample(addr) <= apbi.psel(pindex) and apbi.penable and apbi.pwrite and pt_idle;
+        end if;
+        if addr = PT_ADDRESS_REG or ((addr = PT_NCHUNK_REG or addr = PT_SHIFT_REG) and
+                                     apbi.pwdata /= bankreg(addr)) then
+          tlb_clear <= invalidate_tlb or (apbi.psel(pindex) and apbi.penable and apbi.pwrite and pt_idle);
+        end if;
+      elsif addr = PT_ADDRESS_REG then
         tlb_clear <= '1';
       end if;
     -- end if;
@@ -1367,6 +1643,19 @@ begin  -- rtl
     end if;
   end process cmd_status;
 
+  wide_address: if WIDE_SG generate
+    process(clk)
+    begin
+      if rising_edge(clk) then
+        if rst = '0' then
+          pt_committed_hi <= (others => '0');
+        elsif sample(PT_ADDRESS_REG) = '1' then
+          pt_committed_hi <= bankreg(PT_ADDRESS_EXTENDED_REG);
+        end if;
+      end if;
+    end process;
+  end generate;
+
   -- Other registers
   registers: for i in 0 to MAXREGNUM - 1 generate
     written_from_noc: if i /= STATUS_REG and available_reg_mask(i) = '1' generate
@@ -1375,6 +1664,9 @@ begin  -- rtl
         if clk'event and clk = '1' then  -- rising clock edge
           if rst = '0' then                   -- synchronous reset (active low)
             bankreg(i) <= bankdef(i);
+          elsif WIDE_SG and i = PT_ADDRESS_EXTENDED_REG and
+                (sample(PT_ADDRESS_REG) = '1' or sample(CMD_REG) = '1') then
+            bankreg(i) <= (others => '0');
           elsif i = YX_REG then
             bankreg(i)(2 * YX_WIDTH - 1 downto 0) <= local_y & local_x;
             if sample(i) = '1' then

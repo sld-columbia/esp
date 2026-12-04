@@ -26,7 +26,10 @@ entity ariane_axi_wrap is
     SLMDDRLength     : std_logic_vector(63 downto 0) := X"0000_0000_4000_0000";
     DRAMBase         : std_logic_vector(63 downto 0) := X"0000_0000_8000_0000";
     DRAMLength       : std_logic_vector(63 downto 0) := X"0000_0000_2000_0000";
-    DRAMCachedLength : std_logic_vector(63 downto 0) := X"0000_0000_2000_0000");
+    DRAMCachedLength : std_logic_vector(63 downto 0) := X"0000_0000_2000_0000";
+    DRAMHighBase : std_logic_vector(63 downto 0) := (others => '0');
+    DRAMHighLength : std_logic_vector(63 downto 0) := (others => '0');
+    DRAMHighCachedLength : std_logic_vector(63 downto 0) := (others => '0'));
   port (
     clk         : in  std_logic;
     rstn        : in  std_logic;
@@ -83,7 +86,10 @@ architecture rtl of ariane_axi_wrap is
       SLMDDRLength     : std_logic_vector(63 downto 0);
       DRAMBase         : std_logic_vector(63 downto 0);
       DRAMLength       : std_logic_vector(63 downto 0);
-      DRAMCachedLength : std_logic_vector(63 downto 0));
+      DRAMCachedLength : std_logic_vector(63 downto 0);
+      DRAMHighBase : std_logic_vector(63 downto 0) := (others => '0');
+      DRAMHighLength : std_logic_vector(63 downto 0) := (others => '0');
+      DRAMHighCachedLength : std_logic_vector(63 downto 0) := (others => '0'));
     port (
       clk             : in  std_logic;
       rstn            : in  std_logic;
@@ -373,6 +379,9 @@ begin  -- architecture rtl
       SLMDDRLength     => SLMDDRLength,
       DRAMBase         => DRAMBase,
       DRAMLength       => DRAMLength,
+      DRAMHighBase     => DRAMHighBase,
+      DRAMHighLength   => DRAMHighLength,
+      DRAMHighCachedLength => DRAMHighCachedLength,
       DRAMCachedLength => DRAMCachedLength)
     port map (
       clk             => clk,

@@ -54,6 +54,7 @@ cores/leon3/sldfpu/ppadd.vhd
 cores/leon3/sldfpu/bwmul.vhd
 cores/leon3/mmutw.vhd
 cores/leon3/mmu_dcache.vhd
+cores/leon3/leon3_snoop_validity.vhd
 cores/leon3/leon3x.vhd
 cores/leon3/leon3sh.vhd
 cores/leon3/div32.vhd

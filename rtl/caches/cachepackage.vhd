@@ -100,6 +100,10 @@ package cachepackage is
   subtype amo_t is std_logic_vector(AMO_BITS - 1 downto 0);
   subtype coh_msg_t is std_logic_vector(COH_MSG_TYPE_WIDTH - 1 downto 0);
   subtype mix_msg_t is std_logic_vector(MIX_MSG_TYPE_WIDTH - 1 downto 0);
+  -- These internal encodings are scoped to the dedicated LLC DMA channels.
+  constant LLC_DMA_FENCE_REQ : mix_msg_t := (others => '0');
+  constant LLC_DMA_FENCE_ACK : std_logic_vector(1 downto 0) := "01";
+  constant LLC_DMA_FENCE_ACK_SPDX : coh_msg_t := "1101";
   subtype bresp_t is std_logic_vector(BRESP_WIDTH - 1 downto 0);
   -- subtype l2_set_t is std_logic_vector(SET_BITS - 1 downto 0);
   -- subtype llc_set_t is std_logic_vector(SET_BITS - 1 downto 0);
@@ -152,6 +156,10 @@ package cachepackage is
 
   function read_word32 (line : line_t; w_off : integer; w32_off : integer)
     return dma_noc_word_t;
+
+  -- Precompute which HLS DMA requester IDs route back to their assigned tile.
+  function dma_route_mask(tile_ids : attribute_vector; xs, ys : yx_vec; xlen, ylen : natural)
+    return std_logic_vector;
 
   function make_header (coh_msg     : coh_msg_t; mem_info : tile_mem_info_vector(0 to MEM_ID_RANGE_MSB);
                         mem_num     : integer; hprot : hprot_t; addr : line_addr_t;
@@ -584,6 +592,57 @@ package body cachepackage is
 
   end function read_word32;
 
+  -- Memory tile owning a cache line when GLOB_PHYS_ADDR_BITS > 32. The line
+  -- address is rebuilt into a full system address with a zero offset and the
+  -- whole line must sit in one DRAM region. Unmapped lines must be rejected
+  -- before they reach the cache, so a miss here is an invariant violation; the
+  -- header then falls back to the first memory tile.
+  function line_mem_route (mem_info : tile_mem_info_vector; mem_num : integer;
+                           addr     : line_addr_t)
+    return noc_mem_route_t is
+    variable first_byte : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+    variable last_byte  : std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
+    variable route      : noc_mem_route_t;
+  begin
+    first_byte := (others => '0');
+    for i in addr'range loop
+      if i + OFFSET_BITS < GLOB_PHYS_ADDR_BITS then
+        first_byte(i + OFFSET_BITS) := addr(i);
+      end if;
+    end loop;
+    last_byte := first_byte;
+    last_byte(OFFSET_BITS - 1 downto 0) := (others => '1');
+
+    route := noc_mem_route(mem_info, mem_num, mem_num, first_byte, last_byte);
+
+    -- pragma translate_off
+    assert ADDR_BITS = GLOB_PHYS_ADDR_BITS
+      report "cachepackage: cache ADDR_BITS differs from GLOB_PHYS_ADDR_BITS"
+      severity failure;
+    assert route.valid or is_x(addr)
+      report "cachepackage: cache line is not backed by any DRAM region"
+      severity error;
+    -- pragma translate_on
+
+    return route;
+  end function line_mem_route;
+
+  function dma_route_mask(tile_ids : attribute_vector; xs, ys : yx_vec; xlen, ylen : natural)
+    return std_logic_vector is
+    variable valid : std_logic_vector(xs'range) := (others => '0');
+    variable x, y, tile : natural;
+  begin
+    for i in xs'range loop
+      x := to_integer(unsigned(xs(i)));
+      y := to_integer(unsigned(ys(i)));
+      tile := x + y * xlen;
+      if x < xlen and y < ylen and tile >= tile_ids'low and tile <= tile_ids'high then
+        if tile_ids(tile) = i then valid(i) := '1'; end if;
+      end if;
+    end loop;
+    return valid;
+  end function;
+
   function make_header (coh_msg     : coh_msg_t; mem_info : tile_mem_info_vector(0 to MEM_ID_RANGE_MSB);
                         mem_num     : integer; hprot : hprot_t; addr : line_addr_t;
                         local_x     : local_yx; local_y : local_yx;
@@ -596,6 +655,7 @@ package body cachepackage is
     variable header         : coh_noc_flit_type;
     variable dest_x, dest_y : local_yx;
     variable dest_init      : integer;
+    variable route          : noc_mem_route_t;
     variable reserved       : std_logic_vector(RESERVED_WIDTH-1 downto 0);
     variable noc_msg        : noc_msg_type;
 
@@ -605,7 +665,12 @@ package body cachepackage is
 
       dest_x := mem_info(0).x;
       dest_y := mem_info(0).y;
-      if mem_num /= 1 then
+      if GLOB_PHYS_ADDR_BITS > 32 then
+        -- Route by the full system address of the line.
+        route  := line_mem_route(mem_info, mem_num, addr);
+        dest_x := route.x;
+        dest_y := route.y;
+      elsif mem_num /= 1 then
         for i in 0 to mem_num - 1 loop
           if ((addr(LINE_ADDR_BITS - 1 downto LINE_ADDR_BITS - 12)
                xor conv_std_logic_vector(mem_info(i).haddr, 12))
@@ -654,6 +719,7 @@ package body cachepackage is
     variable header         : coh_noc_flit_type;
     variable dest_x, dest_y : local_yx;
     variable dest_init      : integer;
+    variable route          : noc_mem_route_t;
     variable reserved       : std_logic_vector(RESERVED_WIDTH-1 downto 0);
 
   begin
@@ -662,7 +728,12 @@ package body cachepackage is
 
       dest_x := mem_info(0).x;
       dest_y := mem_info(0).y;
-      if mem_num /= 1 then
+      if GLOB_PHYS_ADDR_BITS > 32 then
+        -- Route by the full system address of the line.
+        route  := line_mem_route(mem_info, mem_num, addr);
+        dest_x := route.x;
+        dest_y := route.y;
+      elsif mem_num /= 1 then
         for i in 0 to mem_num - 1 loop
           if ((addr(LINE_ADDR_BITS - 1 downto LINE_ADDR_BITS - 12)
                xor conv_std_logic_vector(mem_info(i).haddr, 12))

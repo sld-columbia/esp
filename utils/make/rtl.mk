@@ -79,7 +79,12 @@ ifeq ("$(CPU_ARCH)", "cva6")
 VLOG_SRCS += $(shell (find $(ESP_ROOT)/rtl/cores/cva6/cva6/vendor/pulp-platform/axi/src -name "axi_pkg.sv" 2> /dev/null))
 endif
 
-VLOG_SRCS += $(foreach f, $(call safe_strings,$(FLISTS)/vlog.flist), $(ESP_ROOT)/rtl/$(f))
+COMMON_VLOG_FILES = $(call safe_strings,$(FLISTS)/vlog.flist)
+ifeq ($(TECH_TYPE),fpga)
+# ASIC tag SRAMs use fixed macro widths. The FPGA cache instantiates localmem.
+COMMON_VLOG_FILES := $(filter-out %/l2_localmem_asic.sv %/llc_localmem_asic.sv,$(COMMON_VLOG_FILES))
+endif
+VLOG_SRCS += $(addprefix $(ESP_ROOT)/rtl/,$(COMMON_VLOG_FILES))
 VLOG_SRCS += $(foreach f, $(call safe_strings,$(FLISTS)/cores_vlog.flist), $(if $(findstring cores/$(CPU_ARCH), $(f)), $(ESP_ROOT)/rtl/$(f),))
 
 ifeq ($(TECHLIB), inferred)

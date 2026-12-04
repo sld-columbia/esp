@@ -305,14 +305,14 @@ type apb_config_type is array (0 to NAPBCFG-1) of amba_config_word;
     (zx, zxirq(NAHBIRQ-1 downto 0), (others => zx), 0);
   constant apb3_none : apb3_slv_out_type :=
     (zx, '1', '0', zxirq(NAHBIRQ-1 downto 0), (others => zx), 0);
-  constant ahbm_none : ahb_mst_out_type := ( '0', '0', "00", zx,
+  constant ahbm_none : ahb_mst_out_type := ( '0', '0', "00", (others => '0'),
    '0', "000", "000", "0000", zahbdw, zxirq(NAHBIRQ-1 downto 0), (others => zx), 0);
   constant ahbm_in_none : ahb_mst_in_type := ((others => '0'), '0', (others => '0'),
    zahbdw, zxirq(NAHBIRQ-1 downto 0), '0', '0', '0', '0', ztestin);
   constant ahbs_none : ahb_slv_out_type := (
    '1', "00", zahbdw, zx(NAHBMST-1 downto 0), zxirq(NAHBIRQ-1 downto 0), (others => zx), 0);
   constant ahbs_in_none : ahb_slv_in_type := (
-   zy(0 to NAHBSLV-1), zx, '0', "00", "000", "000", zahbdw,
+   zy(0 to NAHBSLV-1), (others => '0'), '0', "00", "000", "000", zahbdw,
    "0000", '1', "0000", '0', zy(0 to NAHBAMR-1), zxirq(NAHBIRQ-1 downto 0),
    '0', '0', '0', '0', ztestin);
 
@@ -754,7 +754,8 @@ type apb_config_type is array (0 to NAPBCFG-1) of amba_config_word;
     index       : integer := 0;  --index for trace print-out
     ahbtrace    : integer := 0;  --AHB trace enable
     hwdebug     : integer := 0;
-    fourgslv    : integer := 0
+    fourgslv    : integer := 0;
+    wide_ddr_ports : hindex_vector := (1 to 0 => 0)
   );
   port (
     rst     : in  std_ulogic;

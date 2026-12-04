@@ -32,7 +32,7 @@ def get_immediate_subdirectories(a_dir):
 
 def print_usage():
     print(sys.argv)
-    print("Usage                    : ./socketgen.py <arch_bits> <cpu_arch> <cache_line_size> <noc_width> <rtl_path> <template_path> <out_path>")
+    print("Usage                    : ./socketgen.py <arch_bits> <cpu_arch> <cache_line_size> <noc_width> <rtl_path> <thirdparty_path> <template_path> <out_path> [<phys_addr_bits>]")
     print("")
     print("      <arch_bits>        : Bit-width for the DMA channel (32, 64)")
     print("")
@@ -45,6 +45,9 @@ def print_usage():
     print("      <rtl_path>         : Path to accelerators' RTL for the target technology")
     print("")
     print("      <template_path>    : Path to file templates")
+    print("")
+    print("      [<phys_addr_bits>] : Optional last argument. Physical address width (32, 48). Defaults to 32.")
+    print("                           48 requires RV64 and noc_width >= 64")
     print("")
     print("      <out_path>         : Output path")
     print("")
@@ -125,6 +128,9 @@ class Component():
     def __init__(self):
         self.name = ""
         self.hlscfg = []
+        self.dma_fence_configs = set()
+        self.line_inval_configs = set()
+        self.incompatible_dma_configs = set()
 
     def __str__(self):
         cfgs = "["
@@ -1067,7 +1073,43 @@ def write_acc_port_map(
 
 
 # TODO replace all hardcoded vector lengths with constants
-def write_cache_interface(f, cac, is_llc):
+def verilog_port_width(module, direction, name):
+    # Stratus emits fixed vector bounds on the installed Verilog top. A bit
+    # width is a property of that specific image, including legacy images.
+    match = re.search(r"\b" + direction + r"\s+(?:(?:wire|reg|logic)\s+)?"
+                      r"(?:\[\s*(\d+)\s*:\s*(\d+)\s*\]\s*)?" +
+                      re.escape(name) + r"\b", module)
+    if match is None:
+        return None
+    return abs(int(match[1]) - int(match[2])) + 1 if match[1] else 1
+
+
+def fpga_cache_selections(package):
+    if not package:
+        return {}
+    with open(package) as source:
+        config = dict((name, int(value)) for name, value in re.findall(
+            r"constant\s+(\w+)\s*:[^;]+?:=\s*(\d+)\s*;", source.read(), re.I))
+    points = {}
+    if config["CFG_CACHE_RTL"]:
+        return points
+    suffix = "_spandex" if config["USE_SPANDEX"] else ""
+    fence = bool(config["CFG_CACHE_DMA_FENCE"])
+    def require(cache, sets, ways, llsc=0):
+        points[(cache + suffix, config[sets], config[ways], llsc)] = fence
+    if config["CFG_NLLC"]:
+        require("llc", "CFG_LLC_SETS", "CFG_LLC_WAYS")
+    if config["CFG_NL2"]:
+        llsc = 0 if suffix else config["GLOB_CPU_LLSC"]
+        require("l2", "CFG_L2_SETS", "CFG_L2_WAYS", llsc)
+        if config["CFG_NL2"] > config["CFG_NCPU_TILE"]:
+            require("l2", "CFG_ACC_L2_SETS", "CFG_ACC_L2_WAYS", llsc)
+    return points
+
+
+def write_cache_interface(f, cac, is_llc, fence_output=False, line_inval=False):
+    if fence_output:
+        f.write("      dma_fence_capable : out std_ulogic;\n")
     if (is_llc and 'spandex' not in cac.name):
         f.write("      clk                          : in std_ulogic;\n")
         f.write("      rst                          : in std_ulogic;\n")
@@ -1212,8 +1254,8 @@ def write_cache_interface(f, cac, is_llc):
                 str(dma_word_offset_bits - 1) + " downto 0);\n")
         f.write("      llc_dma_req_in_data_line         : in std_logic_vector(" +
                 str(bits_per_line - 1) + " downto 0);\n")
-        f.write(
-            "      llc_dma_req_in_data_req_id       : in std_logic_vector(5 downto 0);\n")
+        f.write("      llc_dma_req_in_data_req_id       : in std_logic_vector(" +
+                str(max_n_llc_bits - 1) + " downto 0);\n")
         f.write("      llc_dma_req_in_data_word_mask    : in std_logic_vector(" +
                 str(words_per_line - 1) + "  downto 0);\n")
         f.write("      llc_rsp_in_valid             : in std_ulogic;\n")
@@ -1269,8 +1311,8 @@ def write_cache_interface(f, cac, is_llc):
                 str(bits_per_line - 1) + " downto 0);\n")
         f.write("      llc_dma_rsp_out_data_invack_cnt  : out std_logic_vector(" +
                 str(invack_cnt_bits - 1) + " downto 0);\n")
-        f.write(
-            "      llc_dma_rsp_out_data_req_id      : out std_logic_vector(5 downto 0);\n")
+        f.write("      llc_dma_rsp_out_data_req_id      : out std_logic_vector(" +
+                str(max_n_llc_bits - 1) + " downto 0);\n")
         f.write(
             "      llc_dma_rsp_out_data_dest_id     : out std_logic_vector(3 downto 0);\n")
         f.write("      llc_dma_rsp_out_data_word_offset : out std_logic_vector(" +
@@ -1361,7 +1403,7 @@ def write_cache_interface(f, cac, is_llc):
                 str(bits_per_line - 1) + " downto 0);\n")
         f.write("      l2_inval_valid            : out std_ulogic;\n")
         f.write("      l2_inval_data_addr        : out std_logic_vector(" +
-                str(phys_addr_bits - 1) + " downto 0);\n")
+                str(phys_addr_bits - (offset_bits if line_inval else 0) - 1) + " downto 0);\n")
         f.write("      l2_inval_data_hprot       : out std_logic_vector(1 downto 0);\n")
         f.write("      l2_bresp_valid            : out std_ulogic;\n")
         f.write("      l2_bresp_data             : out std_logic_vector(1 downto 0);\n")
@@ -1443,7 +1485,7 @@ def write_cache_interface(f, cac, is_llc):
                 str(bits_per_line - 1) + " downto 0);\n")
         f.write("      l2_inval_valid            : out std_ulogic;\n")
         f.write("      l2_inval_data_addr        : out std_logic_vector(" +
-                str(phys_addr_bits - 1) + " downto 0);\n")
+                str(phys_addr_bits - (offset_bits if line_inval else 0) - 1) + " downto 0);\n")
         f.write("      l2_inval_data_hprot       : out std_logic_vector(1 downto 0);\n")
         f.write("      l2_bresp_valid            : out std_ulogic;\n")
         f.write("      l2_bresp_data             : out std_logic_vector(1 downto 0);\n")
@@ -1467,8 +1509,13 @@ def write_cache_interface(f, cac, is_llc):
         f.write("      l2_stats_data             : out std_ulogic\n")
 
 
-def write_cache_port_map(f, cac, is_llc):
+def write_cache_port_map(f, cac, is_llc, fence_output=False, line_inval=False):
+    inval_port = "l2_inval_data_addr"
+    if line_inval:
+        inval_port += "(" + str(phys_addr_bits - 1) + " downto " + str(offset_bits) + ")"
     f.write("    port map(\n")
+    if fence_output:
+        f.write("      dma_fence_capable => open,\n")
     if is_llc and 'spandex' in cac.name:
         f.write("      clk                          => clk,\n")
         f.write("      rst                          => rst,\n")
@@ -1689,7 +1736,7 @@ def write_cache_port_map(f, cac, is_llc):
         f.write("      l2_rd_rsp_valid           => l2_rd_rsp_valid,\n")
         f.write("      l2_rd_rsp_data_line       => l2_rd_rsp_data_line,\n")
         f.write("      l2_inval_valid            => l2_inval_valid,\n")
-        f.write("      l2_inval_data_addr        => l2_inval_data_addr,\n")
+        f.write("      l2_inval_data_addr        => " + inval_port + ",\n")
         f.write("      l2_inval_data_hprot       => l2_inval_data_hprot,\n")
         f.write("      l2_bresp_valid            => l2_bresp_valid,\n")
         f.write("      l2_bresp_data             => l2_bresp_data,\n")
@@ -1753,7 +1800,7 @@ def write_cache_port_map(f, cac, is_llc):
         f.write("      l2_rd_rsp_valid           => l2_rd_rsp_valid,\n")
         f.write("      l2_rd_rsp_data_line       => l2_rd_rsp_data_line,\n")
         f.write("      l2_inval_valid            => l2_inval_valid,\n")
-        f.write("      l2_inval_data_addr        => l2_inval_data_addr,\n")
+        f.write("      l2_inval_data_addr        => " + inval_port + ",\n")
         f.write("      l2_inval_data_hprot       => l2_inval_data_hprot,\n")
         f.write("      l2_bresp_valid            => l2_bresp_valid,\n")
         f.write("      l2_bresp_data             => l2_bresp_data,\n")
@@ -1842,6 +1889,7 @@ def gen_tech_dep(
                     "  constant INVACK_CNT_WIDTH      : integer := " +
                     str(invack_cnt_bits) +
                     ";\n")
+                continue
             elif tline.find("-- <<caches-components>>") < 0:
                 f.write(tline)
                 continue
@@ -1851,7 +1899,7 @@ def gen_tech_dep(
                     f.write("\n")
                     f.write("  component " + cac.name + "_" + impl + "\n")
                     f.write("    port (\n")
-                    write_cache_interface(f, cac, is_llc)
+                    write_cache_interface(f, cac, is_llc, impl in cac.dma_fence_configs, impl in cac.line_inval_configs)
                     f.write("    );\n")
                     f.write("  end component;\n\n")
                     f.write("\n")
@@ -2363,6 +2411,19 @@ def gen_tech_indep_impl(
                             " and ways = " +
                             str(ways) +
                             " generate\n")
+                    capable = impl in cac.dma_fence_configs
+                    selected = (cac.name, sets, ways, 0 if is_llc or 'spandex' in cac.name else this_llsc)
+                    if selected in selected_cache_points:
+                        requested = selected_cache_points[selected]
+                        if capable != requested or impl in cac.incompatible_dma_configs:
+                            sys.exit("Incompatible FPGA cache IP " + cac.name + "_" + impl +
+                                     ". Rebuild the selected cache for the configured DMA protocol, requester IDs and 32-bit DMA lanes.")
+                    if os.environ.get("ESP_TECH_TYPE") != "asic":
+                        f.write("    assert work.esp_global.CFG_CACHE_DMA_FENCE = " + str(int(capable)) +
+                                ' report "DMA completion protocol mismatch for ' + cac.name + '_' + impl +
+                                '. Rebuild matching FPGA cache IP or select legacy PA32 IP and CONFIG_DMA_FENCE=n." severity failure;\n')
+                        if impl in cac.incompatible_dma_configs:
+                            f.write('    assert false report "Rebuild this cache IP with verified address, DMA lane and requester-ID ports" severity failure;\n')
                     f.write(
                         "    " +
                         cac.name +
@@ -2373,7 +2434,9 @@ def gen_tech_indep_impl(
                         "_" +
                         impl +
                         "\n")
-                    write_cache_port_map(f, cac, is_llc)
+                    write_cache_port_map(f, cac, is_llc, impl in cac.dma_fence_configs, impl in cac.line_inval_configs)
+                    if impl in cac.line_inval_configs:
+                        f.write("    l2_inval_data_addr(" + str(offset_bits - 1) + " downto 0) <= (others => '0');\n")
                     f.write("  end generate " + impl + "_gen;\n\n")
                 f.write("  end generate hls_gen;\n\n")
                 f.write("end mapping;\n\n")
@@ -2712,7 +2775,7 @@ def gen_tile_acc(accelerator_list, axi_acceleratorlist, template_dir, out_dir):
 #
 
 
-if len(sys.argv) != 9:
+if len(sys.argv) not in (9, 10):
     print_usage()
     sys.exit(1)
 
@@ -2725,6 +2788,12 @@ caches_rtl_dir = sys.argv[5] + "/sccs"
 axi_acc_dir = sys.argv[6]
 template_dir = sys.argv[7]
 out_dir = sys.argv[8]
+if len(sys.argv) == 10:
+    if sys.argv[9] not in ("32", "48"):
+        sys.exit("Physical address width must be 32 or 48")
+    phys_addr_bits = int(sys.argv[9])
+if phys_addr_bits == 48 and (cpu_arch not in ("ariane", "cva6") or arch_bits != 64 or noc_width < 64):
+    sys.exit("48-bit addressing requires RV64 and a DMA NoC payload of at least 64 bits")
 if cpu_arch == "leon3":
     little_endian = 0
 else:
@@ -3018,10 +3087,42 @@ for cac in caches:
         cac_dp = get_immediate_subdirectories(cac_dir)
         for dp_str in cac_dp:
             dp = dp_str.replace(cac + "_", "")
+            # Inspect only the selected top module's port declarations. Older
+            # netlists can coexist in the installation at different design points.
+            rtl_file = os.path.join(cac_dir, dp_str, dp_str + ".v")
+            verified_pins = False
+            if os.path.isfile(rtl_file):
+                with open(rtl_file) as source:
+                    rtl = re.sub(r"//[^\n]*|/\*.*?\*/", "", source.read(), flags=re.S)
+                top = re.search(r"\bmodule\s+" + re.escape(dp_str) + r"\b(.*?)\bendmodule\b", rtl, re.S)
+                if top:
+                    capable = verilog_port_width(top[1], "output", "dma_fence_capable") == 1
+                    if capable:
+                        cacd.dma_fence_configs.add(dp)
+                    if cac.startswith("llc"):
+                        # The normal Stratus export uses fixed bounds. Missing or
+                        # unreadable pins must not silently bind with truncation.
+                        expected = (("input", "llc_dma_req_in_data_word_offset", dma_word_offset_bits),
+                                    ("input", "llc_dma_req_in_data_valid_words", dma_word_offset_bits),
+                                    ("output", "llc_dma_rsp_out_data_word_offset", dma_word_offset_bits),
+                                    ("input", "llc_dma_req_in_data_req_id", max_n_llc_bits),
+                                    ("output", "llc_dma_rsp_out_data_req_id", max_n_llc_bits))
+                        verified_pins = all(verilog_port_width(top[1], direction, name) == width
+                                            for direction, name, width in expected)
+                    else:
+                        inval_bits = verilog_port_width(top[1], "output", "l2_inval_data_addr")
+                        verified_pins = inval_bits == phys_addr_bits
+                        if not capable and inval_bits == phys_addr_bits - offset_bits:
+                            cacd.line_inval_configs.add(dp)
+                            verified_pins = True
+            if not verified_pins:
+                cacd.incompatible_dma_configs.add(dp)
             cacd.hlscfg.append(dp)
             print("    INFO: Found implementation " + dp + " for " + cac)
     cache_list.append(cacd)
 
+
+selected_cache_points = fpga_cache_selections(os.environ.get("ESP_FPGA_CACHE_CONFIG"))
 
 # Generate RTL
 print("    INFO: Generating RTL to " + out_dir)

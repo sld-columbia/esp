@@ -195,6 +195,20 @@ architecture rtl of axi2mig_up is
   begin
   
   sys_rst <= not rst_n_async;
+  -- At the MIG input a valid transaction must already have a 32-bit local address.
+  -- pragma translate_off
+  check_controller_address : if ddr_axi_si.aw.addr'length > 32 generate
+    process(ddr_axi_si, rst_n_syn)
+    begin
+      if rst_n_syn = '1' then
+        assert ddr_axi_si.aw.valid /= '1' or unsigned(ddr_axi_si.aw.addr(ddr_axi_si.aw.addr'high downto 32)) = 0
+          report "MIG received out-of-range AW address" severity failure;
+        assert ddr_axi_si.ar.valid /= '1' or unsigned(ddr_axi_si.ar.addr(ddr_axi_si.ar.addr'high downto 32)) = 0
+          report "MIG received out-of-range AR address" severity failure;
+      end if;
+    end process;
+  end generate;
+  -- pragma translate_on
   no_clamshell_gen: if clamshell = 0 generate
     mig_inst : mig
       PORT MAP (
@@ -221,7 +235,7 @@ architecture rtl of axi2mig_up is
         c0_ddr4_ui_clk_sync_rst     => ui_clk_sync_rst,
         c0_ddr4_aresetn             => rst_n_syn,
         c0_ddr4_s_axi_awid          => ddr_axi_si.aw.id(7 downto 0),
-        c0_ddr4_s_axi_awaddr        => ddr_axi_si.aw.addr,
+        c0_ddr4_s_axi_awaddr        => ddr_axi_si.aw.addr(31 downto 0),
         c0_ddr4_s_axi_awlen         => ddr_axi_si.aw.len,
         c0_ddr4_s_axi_awsize        => ddr_axi_si.aw.size,
         c0_ddr4_s_axi_awburst       => ddr_axi_si.aw.burst,
@@ -241,7 +255,7 @@ architecture rtl of axi2mig_up is
         c0_ddr4_s_axi_bresp         => ddr_axi_so.b.resp,
         c0_ddr4_s_axi_bvalid        => ddr_axi_so.b.valid,
         c0_ddr4_s_axi_arid          => ddr_axi_si.ar.id(7 downto 0),
-        c0_ddr4_s_axi_araddr        => ddr_axi_si.ar.addr,
+        c0_ddr4_s_axi_araddr        => ddr_axi_si.ar.addr(31 downto 0),
         c0_ddr4_s_axi_arlen         => ddr_axi_si.ar.len,
         c0_ddr4_s_axi_arsize        => ddr_axi_si.ar.size,
         c0_ddr4_s_axi_arburst       => ddr_axi_si.ar.burst,
@@ -290,7 +304,7 @@ architecture rtl of axi2mig_up is
         c0_ddr4_ui_clk_sync_rst     => ui_clk_sync_rst,
         c0_ddr4_aresetn             => rst_n_syn,
         c0_ddr4_s_axi_awid          => ddr_axi_si.aw.id(7 downto 0),
-        c0_ddr4_s_axi_awaddr        => ddr_axi_si.aw.addr,
+        c0_ddr4_s_axi_awaddr        => ddr_axi_si.aw.addr(31 downto 0),
         c0_ddr4_s_axi_awlen         => ddr_axi_si.aw.len,
         c0_ddr4_s_axi_awsize        => ddr_axi_si.aw.size,
         c0_ddr4_s_axi_awburst       => ddr_axi_si.aw.burst,
@@ -310,7 +324,7 @@ architecture rtl of axi2mig_up is
         c0_ddr4_s_axi_bresp         => ddr_axi_so.b.resp,
         c0_ddr4_s_axi_bvalid        => ddr_axi_so.b.valid,
         c0_ddr4_s_axi_arid          => ddr_axi_si.ar.id(7 downto 0),
-        c0_ddr4_s_axi_araddr        => ddr_axi_si.ar.addr,
+        c0_ddr4_s_axi_araddr        => ddr_axi_si.ar.addr(31 downto 0),
         c0_ddr4_s_axi_arlen         => ddr_axi_si.ar.len,
         c0_ddr4_s_axi_arsize        => ddr_axi_si.ar.size,
         c0_ddr4_s_axi_arburst       => ddr_axi_si.ar.burst,

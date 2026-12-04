@@ -61,5 +61,8 @@ soc = SoC_Config(
     root)
 
 esp_config = soc_config(soc)
-create_socmap(esp_config, soc)
+try:
+    create_socmap(esp_config, soc)
+except AddressConfigError as error:
+    sys.exit(str(error))
 create_mmi64_regs(soc)

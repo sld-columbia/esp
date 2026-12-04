@@ -47,6 +47,7 @@ if {[lsearch $fpga_techs $TECH] >= 0} {
     }
     if {$TECH eq "virtexup"} {
 	set_attr fpga_part "xcvu9p-flga2104-2L-e"
+	set_attr verilog_files "$VIVADO/data/verilog/src/unisims/URAM288.v"
     }
 
     set TECH_IS_XILINX 1

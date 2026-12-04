@@ -135,6 +135,7 @@ end;
     STATUS_REG         => '1',
     DEVID_REG          => '1',
     PT_ADDRESS_REG     => '1',
+    PT_ADDRESS_EXTENDED_REG => to_std_logic(boolean'pos(GLOB_PHYS_ADDR_BITS > 32)),
     PT_NCHUNK_REG      => '1',
     PT_SHIFT_REG       => '1',
     PT_NCHUNK_MAX_REG  => '1',

@@ -332,7 +332,10 @@ begin  -- rtl
     case noc6_fifos_current is
       when none =>
         if noc6_out_void = '0' then
-          if (noc6_msg_type = DMA_FROM_DEV and noc6_preamble = PREAMBLE_HEADER) then
+          if work.esp_global.CFG_CACHE_DMA_FENCE /= 0 and noc6_preamble = PREAMBLE_1FLIT and noc6_msg_type = DMA_FENCE_REQ then
+            dma_rcv_wrreq <= not dma_rcv_full;
+            noc6_out_stop <= dma_rcv_full;
+          elsif noc6_msg_type = DMA_FROM_DEV and noc6_preamble = PREAMBLE_HEADER then
             if dma_rcv_full = '0' then
               dma_rcv_wrreq   <= '1';
               noc6_fifos_next <= packet_dma_rcv;
@@ -435,7 +438,9 @@ begin  -- rtl
           noc4_in_void <= dma_snd_empty;
           if noc4_in_stop = '0' then
             dma_snd_rdreq      <= '1';
-            to_noc4_fifos_next <= packet_dma_snd;
+            if get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_snd_data_out) /= PREAMBLE_1FLIT then
+              to_noc4_fifos_next <= packet_dma_snd;
+            end if;
           end if;
         elsif coherent_dma_snd_empty = '0' then
           noc4_in_data <= coherent_dma_snd_data_out;

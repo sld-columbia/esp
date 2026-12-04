@@ -29,6 +29,7 @@ library ieee;
 use ieee.std_logic_1164.all;
 use work.stdlib.all;
 use work.amba.all;
+use work.esp_global.all;
 use work.config_types.all;
 use work.config.all;
 -- pragma translate_off
@@ -68,7 +69,8 @@ entity ahbctrl is
     index       : integer := 0;  --Index for trace print-out
     ahbtrace    : integer := 0;  --AHB trace enable
     hwdebug     : integer := 0;  --Hardware debug
-    fourgslv    : integer := 0   --1=Single slave with single 4 GB bar
+    fourgslv    : integer := 0;  --1=Single slave with single 4 GB bar
+    wide_ddr_ports : hindex_vector := (1 to 0 => 0)  -- memory ID to slave index
   );
   port (
     rst     : in  std_ulogic;
@@ -349,6 +351,14 @@ constant RES_split : std_logic_vector(0 to nahbmx-1) := (others => '0');
         conv_std_logic_vector(cfgmask, 12);
   constant FULLPNP : boolean := (fpnpen /= 0);
 
+  function is_wide_ddr_port(slave : natural) return boolean is
+  begin
+    for id in wide_ddr_ports'range loop
+      if wide_ddr_ports(id) = slave then return true; end if;
+    end loop;
+    return false;
+  end;
+
   signal r, rin : reg_type;
   signal rsplit, rsplitin : std_logic_vector(0 to nahbmx-1);
 
@@ -374,7 +384,9 @@ begin
   variable cfgsel  : std_ulogic;
   variable hresp   : std_logic_vector(1 downto 0);
   variable hrdata  : std_logic_vector(AHBDW-1 downto 0);
-  variable haddr   : std_logic_vector(31 downto 0);
+  variable haddr   : std_logic_vector(msto(0).haddr'range);
+  variable legacy_address, bar_hit : boolean;
+  variable region, ddr_port : integer;
   variable hirq    : std_logic_vector(NAHBIRQ-1 downto 0);
   variable arb     : std_ulogic;
   variable hconfndx : integer range 0 to 7;
@@ -433,28 +445,48 @@ begin
 
     hsel := (others => '0'); hmbsel := (others => '0');
 
+    -- GRLIB BAR and PnP fields describe the low 4 GiB. DDR proxies opt in
+    -- to the generated full-width system map, using BAR 0 for DRAM.
+    legacy_address := haddr(haddr'high downto 32) = (haddr'high downto 32 => '0');
+    ddr_port := -1;
+    if GLOB_PHYS_ADDR_BITS > 32 and wide_ddr_ports'length /= 0 then
+      region := dram_region_index(haddr, haddr);
+      if region >= 0 then
+        if DRAM_REGIONS(region).memory_id >= wide_ddr_ports'low and
+           DRAM_REGIONS(region).memory_id <= wide_ddr_ports'high then
+          ddr_port := wide_ddr_ports(DRAM_REGIONS(region).memory_id);
+        end if;
+      end if;
+    end if;
+
     if fourgslv = 0 then
       for i in 0 to nahbs-1 loop
         for j in NAHBIR to NAHBCFG-1 loop
           area := slvo(i).hconfig(j)(1 downto 0);
+          bar_hit := false;
           case area is
             when "10" =>
-              if ((ioen = 0) or ((IOAREA and IOMSK) /= (haddr(31 downto 20) and IOMSK))) and
-                ((slvo(i).hconfig(j)(31 downto 20) and slvo(i).hconfig(j)(15 downto 4)) =
-                 (haddr(31 downto 20) and slvo(i).hconfig(j)(15 downto 4))) and
-                (slvo(i).hconfig(j)(15 downto 4) /= "000000000000")
-              then hsel(i) := '1'; hmbsel(j-NAHBIR) := '1'; end if;
+              if GLOB_PHYS_ADDR_BITS > 32 and j = NAHBIR and is_wide_ddr_port(i) then
+                bar_hit := i = ddr_port;
+              else
+                bar_hit := legacy_address and
+                  ((ioen = 0) or ((IOAREA and IOMSK) /= (haddr(31 downto 20) and IOMSK))) and
+                  ((slvo(i).hconfig(j)(31 downto 20) and slvo(i).hconfig(j)(15 downto 4)) =
+                   (haddr(31 downto 20) and slvo(i).hconfig(j)(15 downto 4)));
+              end if;
             when "11" =>
-              if ((ioen /= 0) and ((IOAREA and IOMSK) = (haddr(31 downto 20) and IOMSK))) and
+              bar_hit := legacy_address and (ioen /= 0) and
+                ((IOAREA and IOMSK) = (haddr(31 downto 20) and IOMSK)) and
                 ((slvo(i).hconfig(j)(31 downto 20) and slvo(i).hconfig(j)(15 downto 4)) =
-                 (haddr(19 downto  8) and slvo(i).hconfig(j)(15 downto 4))) and
-                (slvo(i).hconfig(j)(15 downto 4) /= "000000000000")
-              then hsel(i) := '1'; hmbsel(j-NAHBIR) := '1'; end if;
+                 (haddr(19 downto 8) and slvo(i).hconfig(j)(15 downto 4)));
             when others =>
           end case;
+          if bar_hit and slvo(i).hconfig(j)(15 downto 4) /= x"000" then
+            hsel(i) := '1'; hmbsel(j-NAHBIR) := '1';
+          end if;
         end loop;
       end loop;
-    else
+    elsif legacy_address then
       -- There is only one slave on the bus. The slave has only one bar, which
       -- maps 4 GB address space.
       hsel(0) := '1'; hmbsel(0) := '1';
@@ -487,7 +519,7 @@ begin
     if ((((IOAREA and IOMSK) = (haddr(31 downto 20) and IOMSK)) and (ioen /= 0))
       or ((IOAREA = haddr(31 downto 20)) and (ioen = 0))) and
        ((CFGAREA and CFGMSK) = (haddr(19 downto  8) and CFGMSK))
-       and (cfgmask /= 0)
+       and (cfgmask /= 0) and legacy_address
     then cfgsel := '1'; hsel := (others => '0');
     else cfgsel := '0'; end if;
 
@@ -738,7 +770,7 @@ begin
     variable hsize : std_logic_vector(2 downto 0);
     variable htrans : std_logic_vector(1 downto 0);
     variable hmaster : std_logic_vector(3 downto 0);
-    variable haddr : std_logic_vector(31 downto 0);
+    variable haddr : std_logic_vector(lslvi.haddr'range);
     variable hwdata, hrdata : std_logic_vector(127 downto 0);
     variable mbit, bitoffs : integer;
     variable t : integer;

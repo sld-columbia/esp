@@ -289,9 +289,19 @@ module crossbar_wrap
       DRAM     = 1
    } axi_slaves_t;
 
+`ifdef ESP_CVA6
+   // The CVA6 decoder requires address inputs and map rules of equal width.
+   // Widen a 32-bit comparison only when a half-open region ends at 2^32.
+   localparam bit TopEnd = 33'(DRAMBase) + 33'(DRAMLength) >= 33'h1_0000_0000 ||
+                           33'(ROMBase) + 33'(ROMLength) >= 33'h1_0000_0000;
+   localparam int DecodeWidth = AXI_ADDR_WIDTH + (AXI_ADDR_WIDTH == 32 && TopEnd);
+`else
+   localparam int DecodeWidth = AXI_ADDR_WIDTH;
+`endif
+
    AXI_BUS
      #(
-       .AXI_ADDR_WIDTH ( AXI_ADDR_WIDTH   ),
+       .AXI_ADDR_WIDTH ( DecodeWidth      ),
        .AXI_DATA_WIDTH ( AXI_DATA_WIDTH     ),
        .AXI_ID_WIDTH   ( AXI_ID_WIDTH ),
        .AXI_USER_WIDTH ( AXI_USER_WIDTH     )
@@ -299,7 +309,7 @@ module crossbar_wrap
 
    AXI_BUS
      #(
-       .AXI_ADDR_WIDTH ( AXI_ADDR_WIDTH     ),
+       .AXI_ADDR_WIDTH ( DecodeWidth        ),
        .AXI_DATA_WIDTH ( AXI_DATA_WIDTH     ),
        .AXI_ID_WIDTH   ( AXI_ID_WIDTH_SLV ),
        .AXI_USER_WIDTH ( AXI_USER_WIDTH     )
@@ -321,20 +331,24 @@ module crossbar_wrap
       AxiIdWidthSlvPorts: unsigned'(AXI_ID_WIDTH),
       AxiIdUsedSlvPorts:  unsigned'(AXI_ID_WIDTH),
       UniqueIds:          1'b0,
-      AxiAddrWidth:       unsigned'(AXI_ADDR_WIDTH),
+      AxiAddrWidth:       unsigned'(DecodeWidth),
       AxiDataWidth:       unsigned'(AXI_DATA_WIDTH),
       NoAddrRules:        unsigned'(NSLV)
     };
 
-    axi_pkg::xbar_rule_64_t [NSLV-1:0] addr_map;
+    typedef struct packed {
+      int unsigned idx;
+      logic [DecodeWidth-1:0] start_addr, end_addr;
+    } controller_rule_t;
+    controller_rule_t [NSLV-1:0] addr_map;
     assign addr_map = '{
-      '{ idx: DRAM, start_addr: 64'(DRAMBase), end_addr: 64'(DRAMBase) + 64'(DRAMLength) },
-      '{ idx: ROM,  start_addr: 64'(ROMBase),  end_addr: 64'(ROMBase)  + 64'(ROMLength)  }
+      '{ idx: DRAM, start_addr: DecodeWidth'(DRAMBase), end_addr: DecodeWidth'(DRAMBase) + DecodeWidth'(DRAMLength) },
+      '{ idx: ROM,  start_addr: DecodeWidth'(ROMBase),  end_addr: DecodeWidth'(ROMBase)  + DecodeWidth'(ROMLength)  }
     };
     axi_xbar_intf #(
       .AXI_USER_WIDTH ( AXI_USER_WIDTH           ),
       .Cfg            ( AXI_XBAR_CFG             ),
-      .rule_t         ( axi_pkg::xbar_rule_64_t  )
+      .rule_t         ( controller_rule_t        )
     ) i_axi_xbar (
       .clk_i                 ( clk      ),
       .rst_ni                ( rstn     ),
@@ -365,12 +379,12 @@ module crossbar_wrap
         .slave        (slave),
         .master       (master),
         .start_addr_i ({
-            DRAMBase[AXI_ADDR_WIDTH-1:0],
-            ROMBase[AXI_ADDR_WIDTH-1:0]
+            AXI_ADDR_WIDTH'(DRAMBase),
+            AXI_ADDR_WIDTH'(ROMBase)
         }),
         .end_addr_i   ({
-            DRAMBase[AXI_ADDR_WIDTH-1:0] + DRAMLength[AXI_ADDR_WIDTH-1:0] - 1,
-            ROMBase[AXI_ADDR_WIDTH-1:0]  + ROMLength[AXI_ADDR_WIDTH-1:0] - 1
+            AXI_ADDR_WIDTH'(DRAMBase) + AXI_ADDR_WIDTH'(DRAMLength) - 1,
+            AXI_ADDR_WIDTH'(ROMBase)  + AXI_ADDR_WIDTH'(ROMLength) - 1
         }),
         .valid_rule_i ({{NSLV}{1'b1}})
       );

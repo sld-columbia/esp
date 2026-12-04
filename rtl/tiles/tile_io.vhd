@@ -129,6 +129,15 @@ end;
 
 architecture rtl of tile_io is
 
+  function ddr_ports return hindex_vector is
+    variable ports : hindex_vector(0 to CFG_NMEM_TILE - 1);
+  begin
+    for id in ports'range loop
+      ports(id) := ddr_hindex(id);
+    end loop;
+    return ports;
+  end;
+
   -- Tile synchronous reset
   signal rst : std_ulogic;
 
@@ -492,6 +501,7 @@ begin
     generic map (defmast => CFG_DEFMST, split => CFG_SPLIT,
                  rrobin  => CFG_RROBIN, ioaddr => CFG_AHBIO, fpnpen => CFG_FPNPEN,
                  nahbm   => CFG_GRETH + CFG_DSU_ETH  + CFG_IOLINK_EN + 2, nahbs => maxahbs,
+                 wide_ddr_ports => ddr_ports,
                  cfgmask => 0)
     port map (rst, tile_clk, ahbmi, ahbmo, ahbsi, ctrl_ahbso);
 

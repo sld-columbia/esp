@@ -216,7 +216,8 @@ package leon3 is
     npasi     : integer range 0 to 1  := 0;
     pwrpsr    : integer range 0 to 1  := 0;
     rex       : integer range 0 to 1  := 0;
-    altwin    : integer range 0 to 1  := 0
+    altwin    : integer range 0 to 1  := 0;
+    l1_retirement : integer range 0 to 1 := 0
   );
   port (
     clk    : in  std_ulogic;
@@ -230,7 +231,9 @@ package leon3 is
     irqi   : in  l3_irq_in_type;
     irqo   : out l3_irq_out_type;
     dbgi   : in  l3_debug_in_type;
-    dbgo   : out l3_debug_out_type
+    dbgo   : out l3_debug_out_type;
+    snoop_req : in ace_req_type := ace_req_none;
+    snoop_rsp : out ace_resp_type
   );
   end component; 
 
@@ -1085,7 +1088,8 @@ component leon3x
     npasi     : integer range 0 to 1  := 0;
     pwrpsr    : integer range 0 to 1  := 0;
     rex       : integer               := 0;
-    altwin    : integer range 0 to 1  := 0
+    altwin    : integer range 0 to 1  := 0;
+    l1_retirement : integer range 0 to 1 := 0
   );
   port (
     clk    : in  std_ulogic;    -- free-running clock
@@ -1105,7 +1109,9 @@ component leon3x
     fpui   : out grfpu_in_type;
     fpuo   : in  grfpu_out_type;
     dflush : out std_ulogic;
-    clken  : in  std_ulogic
+    clken  : in  std_ulogic;
+    snoop_req : in ace_req_type := ace_req_none;
+    snoop_rsp : out ace_resp_type
   );
 end component;
 

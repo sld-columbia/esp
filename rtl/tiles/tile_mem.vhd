@@ -10,6 +10,7 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 use work.esp_global.all;
 use work.amba.all;
+use work.axi_ddr_address.all;
 use work.stdlib.all;
 use work.sld_devices.all;
 use work.devices.all;
@@ -407,6 +408,43 @@ begin
 
   axi_crossbar_gen: if this_has_ddr /= 0 generate
   -- instantiate the bus if using on-chip DDR controller
+    constant memory_rom_base : std_logic_vector(31 downto 0) := x"00000000";
+    constant memory_rom_length : std_logic_vector(31 downto 0) := x"00001000";
+    type bus_address_array is array (0 to 2) of system_paddr;
+    signal aw_address, ar_address : bus_address_array;
+    signal masters : axi_mosi_vector(0 to 2);
+  begin
+    check_decode_hole : if GLOB_PHYS_ADDR_BITS > 32 generate
+      assert unsigned(DDR_DECODE_ERROR) >= resize(unsigned(memory_rom_base), GLOB_PHYS_ADDR_BITS) + unsigned(memory_rom_length)
+             and unsigned(DDR_DECODE_ERROR) < unsigned(DRAM_BASE)
+        report "Rejected AXI address must decode to neither ROM nor DDR" severity failure;
+      -- The local crossbar's ROM channels are tied inactive below. PA48 must
+      -- return DECERR for this hole instead of hanging on an unbacked slave.
+      -- pragma translate_off
+      process(tile_clk)
+      begin
+        if rising_edge(tile_clk) and rst = '1' then
+          assert rom_out.ar.valid /= '1' and rom_out.aw.valid /= '1'
+            report "PA48 selected the memory tile's unbacked ROM port" severity failure;
+        end if;
+      end process;
+      -- pragma translate_on
+    end generate;
+    masters <= (mst0_out, mst1_out, mst2_out);
+    ingress : for i in masters'range generate
+      legacy : if GLOB_PHYS_ADDR_BITS = 32 generate
+        aw_address(i) <= masters(i).aw.addr;
+        ar_address(i) <= masters(i).ar.addr;
+      end generate;
+      wide : if GLOB_PHYS_ADDR_BITS /= 32 generate
+        aw_address(i) <= controller_address(masters(i).aw.addr, masters(i).aw.len, masters(i).aw.size,
+                                            masters(i).aw.burst, this_mem_id) when masters(i).aw.valid = '1'
+                         else (others => '0');
+        ar_address(i) <= controller_address(masters(i).ar.addr, masters(i).ar.len, masters(i).ar.size,
+                                            masters(i).ar.burst, this_mem_id) when masters(i).ar.valid = '1'
+                         else (others => '0');
+      end generate;
+    end generate;
   axi2 : crossbar_wrap                       -- AXICrossbar
     generic map (
       NMST 		=> 3,
@@ -417,8 +455,8 @@ begin
       AXI_DATA_WIDTH 	=> AXIDW,
       AXI_USER_WIDTH 	=>  4,
       AXI_STRB_WIDTH 	=> AW,
-      ROMBase 		=> X"0000_0000",
-      ROMLength 	=> X"0000_1000",
+      ROMBase       => memory_rom_base,
+      ROMLength     => memory_rom_length,
       DRAMBase 		=> DRAM_BASE,
       DRAMLength 	=> DRAM_LENGTH
     )
@@ -426,7 +464,7 @@ begin
       clk 		    => tile_clk,
       rstn 		    => rst,
       mst0_aw_id 	=> mst0_out.aw.id(1 downto 0),
-      mst0_aw_addr 	=> mst0_out.aw.addr,
+      mst0_aw_addr 	=> aw_address(0),
       mst0_aw_len 	=> mst0_out.aw.len,
       mst0_aw_size 	=> mst0_out.aw.size,
       mst0_aw_burst => mst0_out.aw.burst,
@@ -451,7 +489,7 @@ begin
       mst0_b_valid 	=> mst0_in.b.valid,
       mst0_b_ready 	=> mst0_out.b.ready,
       mst0_ar_id 	=> mst0_out.ar.id(1 downto 0),
-      mst0_ar_addr 	=> mst0_out.ar.addr,
+      mst0_ar_addr 	=> ar_address(0),
       mst0_ar_len 	=> mst0_out.ar.len,
       mst0_ar_size 	=> mst0_out.ar.size,
       mst0_ar_burst => mst0_out.ar.burst,
@@ -472,7 +510,7 @@ begin
       mst0_r_ready 	=> mst0_out.r.ready,
 
       mst1_aw_id 	=> mst1_out.aw.id(1 downto 0),
-      mst1_aw_addr 	=> mst1_out.aw.addr,
+      mst1_aw_addr 	=> aw_address(1),
       mst1_aw_len 	=> mst1_out.aw.len,
       mst1_aw_size 	=> mst1_out.aw.size,
       mst1_aw_burst => mst1_out.aw.burst,
@@ -497,7 +535,7 @@ begin
       mst1_b_valid 	=> mst1_in.b.valid,
       mst1_b_ready 	=> mst1_out.b.ready,
       mst1_ar_id	=> mst1_out.ar.id(1 downto 0),
-      mst1_ar_addr 	=> mst1_out.ar.addr,
+      mst1_ar_addr 	=> ar_address(1),
       mst1_ar_len 	=> mst1_out.ar.len,
       mst1_ar_size 	=> mst1_out.ar.size,
       mst1_ar_burst	=> mst1_out.ar.burst,
@@ -518,7 +556,7 @@ begin
       mst1_r_ready 	=> mst1_out.r.ready,
 
       mst2_aw_id 	=> mst2_out.aw.id(1 downto 0),
-      mst2_aw_addr 	=> mst2_out.aw.addr,
+      mst2_aw_addr 	=> aw_address(2),
       mst2_aw_len 	=> mst2_out.aw.len,
       mst2_aw_size 	=> mst2_out.aw.size,
       mst2_aw_burst => mst2_out.aw.burst,
@@ -543,7 +581,7 @@ begin
       mst2_b_valid 	=> mst2_in.b.valid,
       mst2_b_ready 	=> mst2_out.b.ready,
       mst2_ar_id	=> mst2_out.ar.id(1 downto 0),
-      mst2_ar_addr 	=> mst2_out.ar.addr,
+      mst2_ar_addr 	=> ar_address(2),
       mst2_ar_len 	=> mst2_out.ar.len,
       mst2_ar_size 	=> mst2_out.ar.size,
       mst2_ar_burst => mst2_out.ar.burst,
@@ -750,7 +788,9 @@ begin
         narrow_noc  		=> 0,
         cacheline   		=> CFG_DLINE,	
 		this_coh_flit_size  => COH_NOC_FLIT_SIZE,
-		dma_multi_ot        => DMA_MULTI_OT_EN)
+		dma_multi_ot        => DMA_MULTI_OT_EN,
+                noc_xlen            => CFG_XLEN,
+                noc_ylen            => CFG_YLEN)
       port map (
         ACLK  		=> tile_clk,
         ARESETn 	=> rst,
@@ -910,7 +950,9 @@ begin
         narrow_noc  		=> 0,
         cacheline   		=> CFG_DLINE,
 		this_coh_flit_size  => ARCH_NOC_FLIT_SIZE,
-		dma_multi_ot        => DMA_MULTI_OT_EN)
+		dma_multi_ot        => DMA_MULTI_OT_EN,
+                noc_xlen            => CFG_XLEN,
+                noc_ylen            => CFG_YLEN)
       port map (
         ACLK  		=> tile_clk,
         ARESETn 	=> rst,
@@ -1143,7 +1185,8 @@ begin
         narrow_noc  => 0,
         cacheline   => 1,
 		this_coh_flit_size  => ARCH_NOC_FLIT_SIZE,
-		dma_multi_ot        => DMA_MULTI_OT_EN)
+		dma_multi_ot        => DMA_MULTI_OT_EN,
+                native_dma_fence    => 0)
       port map (
         ACLK  		=> tile_clk,
         ARESETn 	=> rst,

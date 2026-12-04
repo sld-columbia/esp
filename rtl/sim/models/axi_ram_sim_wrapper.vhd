@@ -1,30 +1,8 @@
 library ieee;
 use ieee.std_logic_1164.all;
 
-use work.grlib_config.all;
 use work.amba.all;
-use work.stdlib.all;
-use work.devices.all;
-use work.gencomp.all;
-use work.leon3.all;
-use work.misc.all;
-use work.net.all;
-library unisim;
--- pragma translate_off
-use work.sim.all;
--- pragma translate_on
-use unisim.VCOMPONENTS.all;
-use work.monitor_pkg.all;
-use work.sldacc.all;
-use work.tile.all;
-use work.nocpackage.all;
-use work.cachepackage.all;
-use work.coretypes.all;
-use work.config.all;
 use work.esp_global.all;
-use work.socmap.all;
-use work.tiles_pkg.all;
-use work.axi2mig_pkg.all;
 
 entity axi_ram_sim is 
   generic (
@@ -45,6 +23,17 @@ end;
 
   architecture rtl of axi_ram_sim is
 
+  function boot_controller_base return std_logic_vector is
+    variable idx : integer;
+  begin
+    if GLOB_PHYS_ADDR_BITS = 32 then
+      return DRAM_BASE;
+    end if;
+    idx := dram_region_index(DRAM_BASE, DRAM_BASE);
+    assert idx >= 0 report "Boot address has no backing DRAM region" severity failure;
+    return DRAM_REGIONS(idx).controller_base(31 downto 0);
+  end function;
+
   component axi_ram_sim_model is
     generic(
       kbytes          : integer := 1;
@@ -52,7 +41,8 @@ end;
       ADDR_WIDTH      : integer := 32;
       STRB_WIDTH      : integer := 4;
       ID_WIDTH        : integer := 8;
-      PIPELINE_OUTPUT     : integer := 0
+      PIPELINE_OUTPUT : integer := 0;
+      BOOT_BASE       : std_logic_vector(31 downto 0) := x"80000000"
     );
     port(
       clk         : in std_logic;
@@ -110,6 +100,7 @@ end;
 	axiram : axi_ram_sim_model
       generic map (
         kbytes          => kbytes,
+        BOOT_BASE       => boot_controller_base,
         DATA_WIDTH      => DATA_WIDTH,
         ADDR_WIDTH      => ADDR_WIDTH,
         STRB_WIDTH      => STRB_WIDTH,

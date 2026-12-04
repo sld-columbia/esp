@@ -5,6 +5,7 @@
 
 from tkinter import *
 from tkinter import messagebox
+import io
 import os.path
 import glob
 import sys
@@ -290,7 +291,32 @@ class SoC_Config():
                                 line_bak.replace(
                                     "\n",
                                     ""))
-        fp = open(filename, 'r')
+        # The legacy fields are positional. Extract the optional named width so
+        # configurations may place it alongside the CPU or memory settings.
+        self.phys_addr_bits.set(32)
+        positional = []
+        seen_width = False
+        seen_fence = False
+        self.dma_fence.set(1)
+        with open(filename) as config:
+            for setting in config:
+                if setting.strip() == "#CONFIG_PHYS_ADDR_BITS is not set":
+                    continue
+                key, separator, value = setting.partition("=")
+                if key.strip() == "CONFIG_DMA_FENCE" or setting.strip() == "#CONFIG_DMA_FENCE is not set":
+                    enabled = value.strip() if separator else "n"
+                    if seen_fence or enabled not in ("y", "n"):
+                        raise SystemExit("CONFIG_DMA_FENCE must be specified once as y or n")
+                    self.dma_fence.set(int(enabled == "y"))
+                    seen_fence = True
+                elif key.strip() == "CONFIG_PHYS_ADDR_BITS":
+                    if seen_width or not separator or value.strip() not in ("32", "48"):
+                        raise SystemExit("CONFIG_PHYS_ADDR_BITS must be specified once as 32 or 48")
+                    self.phys_addr_bits.set(int(value))
+                    seen_width = True
+                else:
+                    positional.append(setting)
+        fp = io.StringIO("".join(positional))
         # CPU architecture
         line = fp.readline()
         item = line.split()
@@ -685,6 +711,10 @@ class SoC_Config():
             fp.write("CONFIG_HAS_DVFS = y\n")
         else:
             fp.write("#CONFIG_HAS_DVFS is not set\n")
+        if not self.dma_fence.get():
+            fp.write("CONFIG_DMA_FENCE = n\n")
+        if self.phys_addr_bits.get() != 32:
+            fp.write(f"CONFIG_PHYS_ADDR_BITS = {self.phys_addr_bits.get()}\n")
         # Trailing optional knobs. These must stay after every positional
         # entry: read_config parses the file positionally and scans only the
         # tail for them.
@@ -745,6 +775,8 @@ class SoC_Config():
         # (0 = the memory tile serves DMA reads one at a time, 1 = enabled)
         self.dma_multi_ot_en = IntVar(master=tk_master)
         # SLM
+        self.phys_addr_bits = IntVar(master=tk_master, value=32)
+        self.dma_fence = IntVar(master=tk_master, value=1)
         self.slm_kbytes = IntVar(master=tk_master)
         self.dram_size_mb = IntVar(master=tk_master, value=1024)
         # Peripherals
