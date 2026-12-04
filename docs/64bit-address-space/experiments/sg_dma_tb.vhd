@@ -540,11 +540,16 @@ begin
           irq_before := irqs;
           flush_done <= '0';
           done <= '1'; tick; done <= '0';
-          wait until rising_edge(clk) and flush='1'; tick;
-          for i in 1 to 4 loop
+          for i in 1 to 32 loop
+            exit when flush='1';
+            tick;
+          end loop;
+          assert flush='1' report "FULL crossing did not request a private cache flush" severity failure;
+          -- Hold longer than the entire allowed post-acknowledgment response window.
+          for i in 1 to 31 loop
+            tick;
             assert bank(STATUS_REG)=x"00000001" and irqs=irq_before
               report "FULL crossing retired before the private cache flush" severity failure;
-            tick;
           end loop;
           flush_done <= '1';
           for i in 1 to 8 loop tick; end loop;
