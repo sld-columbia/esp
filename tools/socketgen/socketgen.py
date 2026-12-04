@@ -18,6 +18,12 @@ import re
 import math
 
 TOOLS_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+# Width of the optional accelerator read-request tag. Mirrors
+# DMA_ACC_TAG_WIDTH in rtl/noc/nocpackage.vhd (the generated component
+# declarations cannot see that package); a mismatch fails at compile time in
+# the socket wrapper's port map.
+DMA_ACC_TAG_WIDTH = 4
 VORTEX_TOOLS = os.path.join(TOOLS_ROOT, "vortex")
 if VORTEX_TOOLS not in sys.path:
     sys.path.append(VORTEX_TOOLS)
@@ -708,6 +714,9 @@ def write_acc_interface(
             "      dma_read_ctrl_data_user    : out std_logic_vector(" +
             str(5) +
             " downto 0);\n")
+        if getattr(acc, 'multiot', False):
+            f.write("      dma_read_ctrl_data_tag     : out std_logic_vector(" +
+                    str(DMA_ACC_TAG_WIDTH - 1) + " downto 0);\n")
         f.write("      dma_write_ctrl_valid       : out std_ulogic;\n")
         f.write("      dma_write_ctrl_ready       : in  std_ulogic;\n")
         f.write(
@@ -730,6 +739,10 @@ def write_acc_interface(
         f.write("      dma_read_chnl_ready        : out std_ulogic;\n")
         f.write("      dma_read_chnl_data         : in  std_logic_vector(" +
                 str(noc_width - 1) + " downto 0);\n")
+        if getattr(acc, 'multiot', False):
+            f.write("      dma_read_chnl_tag          : in  std_logic_vector(" +
+                    str(DMA_ACC_TAG_WIDTH - 1) + " downto 0);\n")
+            f.write("      dma_read_chnl_last         : in  std_ulogic;\n")
         f.write("      dma_write_chnl_valid       : out std_ulogic;\n")
         f.write("      dma_write_chnl_ready       : in  std_ulogic;\n")
         f.write("      dma_write_chnl_data        : out std_logic_vector(" +
@@ -1049,6 +1062,8 @@ def write_acc_port_map(
         f.write("      dma_read_ctrl_data_length  => dma_read_ctrl_data_length,\n")
         f.write("      dma_read_ctrl_data_size    => dma_read_ctrl_data_size,\n")
         f.write("      dma_read_ctrl_data_user    => dma_read_ctrl_data_user,\n")
+        if getattr(acc, 'multiot', False):
+            f.write("      dma_read_ctrl_data_tag     => dma_read_ctrl_data_tag,\n")
         f.write("      dma_write_ctrl_valid       => dma_write_ctrl_valid,\n")
         f.write("      dma_write_ctrl_ready       => dma_write_ctrl_ready,\n")
         f.write("      dma_write_ctrl_data_index  => dma_write_ctrl_data_index,\n")
@@ -1058,12 +1073,22 @@ def write_acc_port_map(
         f.write("      dma_read_chnl_valid        => dma_read_chnl_valid,\n")
         f.write("      dma_read_chnl_ready        => dma_read_chnl_ready,\n")
         f.write("      dma_read_chnl_data         => dma_read_chnl_data,\n")
+        if getattr(acc, 'multiot', False):
+            f.write("      dma_read_chnl_tag          => dma_read_chnl_tag,\n")
+            f.write("      dma_read_chnl_last         => dma_read_chnl_last,\n")
         f.write("      dma_write_chnl_valid       => dma_write_chnl_valid,\n")
         f.write("      dma_write_chnl_ready       => dma_write_chnl_ready,\n")
         f.write("      dma_write_chnl_data        => dma_write_chnl_data,\n")
         f.write("      acc_done                   => acc_done\n")
         # f.write("      acc_activity               => acc_activity\n")
         f.write("    );\n")
+        if is_noc_interface and not getattr(acc, 'multiot', False):
+            # Accelerator without the multiOT tag interface: keep the
+            # socket's request-tag input driven (legacy zero tag); the
+            # socket's tag/last outputs are simply left unread. The signal
+            # exists only in the socket wrapper (noc_interface template), not
+            # in the per-flow accelerator wrappers that share this port map.
+            f.write("\n  dma_read_ctrl_data_tag <= (others => '0');\n")
 
 
 # TODO replace all hardcoded vector lengths with constants
@@ -1212,8 +1237,8 @@ def write_cache_interface(f, cac, is_llc):
                 str(dma_word_offset_bits - 1) + " downto 0);\n")
         f.write("      llc_dma_req_in_data_line         : in std_logic_vector(" +
                 str(bits_per_line - 1) + " downto 0);\n")
-        f.write(
-            "      llc_dma_req_in_data_req_id       : in std_logic_vector(5 downto 0);\n")
+        f.write("      llc_dma_req_in_data_req_id       : in std_logic_vector(" +
+                str(max_n_llc_bits - 1) + " downto 0);\n")
         f.write("      llc_dma_req_in_data_word_mask    : in std_logic_vector(" +
                 str(words_per_line - 1) + "  downto 0);\n")
         f.write("      llc_rsp_in_valid             : in std_ulogic;\n")
@@ -1269,8 +1294,8 @@ def write_cache_interface(f, cac, is_llc):
                 str(bits_per_line - 1) + " downto 0);\n")
         f.write("      llc_dma_rsp_out_data_invack_cnt  : out std_logic_vector(" +
                 str(invack_cnt_bits - 1) + " downto 0);\n")
-        f.write(
-            "      llc_dma_rsp_out_data_req_id      : out std_logic_vector(5 downto 0);\n")
+        f.write("      llc_dma_rsp_out_data_req_id      : out std_logic_vector(" +
+                str(max_n_llc_bits - 1) + " downto 0);\n")
         f.write(
             "      llc_dma_rsp_out_data_dest_id     : out std_logic_vector(3 downto 0);\n")
         f.write("      llc_dma_rsp_out_data_word_offset : out std_logic_vector(" +
@@ -1361,7 +1386,7 @@ def write_cache_interface(f, cac, is_llc):
                 str(bits_per_line - 1) + " downto 0);\n")
         f.write("      l2_inval_valid            : out std_ulogic;\n")
         f.write("      l2_inval_data_addr        : out std_logic_vector(" +
-                str(phys_addr_bits - 1) + " downto 0);\n")
+                str(phys_addr_bits - offset_bits - 1) + " downto 0);\n")
         f.write("      l2_inval_data_hprot       : out std_logic_vector(1 downto 0);\n")
         f.write("      l2_bresp_valid            : out std_ulogic;\n")
         f.write("      l2_bresp_data             : out std_logic_vector(1 downto 0);\n")
@@ -1842,7 +1867,8 @@ def gen_tech_dep(
                     "  constant INVACK_CNT_WIDTH      : integer := " +
                     str(invack_cnt_bits) +
                     ";\n")
-            elif tline.find("-- <<caches-components>>") < 0:
+                continue
+            if tline.find("-- <<caches-components>>") < 0:
                 f.write(tline)
                 continue
             for cac in cache_list:
@@ -2510,6 +2536,16 @@ def gen_noc_interface(acc, noc_width, template_dir, out_dir, is_axi):
                     "  constant devid         : devid_t                := SLD_" +
                     acc.name.upper() +
                     ";\n")
+            elif "-- <<disjoint_read_depth>>" in tline:
+                f.write("      disjoint_read_depth => " + str(acc.disjoint_read_depth) + ",\n")
+            elif "-- <<disjoint_write_depth>>" in tline:
+                f.write("      disjoint_write_depth => " + str(acc.disjoint_write_depth) + ",\n")
+            elif "-- <<split_dma_issue>>" in tline:
+                f.write("      split_dma_issue    => " + str(acc.split_dma_issue).lower() + ",\n")
+            elif "-- <<disjoint_dma>>" in tline:
+                f.write("      disjoint_dma       => " + str(acc.disjoint_dma).lower() + ",\n")
+            elif "-- <<independent_p2p_write>>" in tline:
+                f.write("      independent_p2p_write => " + str(acc.independent_p2p_write).lower() + ",\n")
             elif tline.find("-- <<tlb_entries>>") >= 0:
                 f.write(
                     "  constant tlb_entries   : integer                := " + str(acc.data) + ";\n")
@@ -2919,6 +2955,10 @@ for acc in accelerators:
     e = elem.getroot()
     for xmlacc in e.findall('accelerator'):
         acc_name = xmlacc.get('name')
+        p2p_write = xmlacc.get('independent_p2p_write', '1').lower()
+        if p2p_write not in ('0', '1', 'false', 'true', 'no', 'yes'):
+            raise ValueError("Invalid independent_p2p_write setting for " + acc)
+        accd.independent_p2p_write = p2p_write in ('1', 'true', 'yes')
 
         print("    INFO: Retrieving information for " + acc)
         if "desc" in xmlacc.attrib:
@@ -2942,6 +2982,22 @@ for acc in accelerators:
         else:
             print("    ERROR: Missing device ID for " + acc)
             sys.exit(1)
+
+        # Optional: the accelerator implements the multiOT tag interface
+        # (dma_read_ctrl_data_tag / dma_read_chnl_tag / dma_read_chnl_last).
+        # Default false keeps every pre-multiOT wrapper elaborating unchanged.
+        accd.multiot = xmlacc.get('multiot', '0') in ('1', 'true', 'yes')
+
+        # The accelerator guarantees that concurrent reads and writes touch
+        # disjoint physical bytes, including after scatter-gather translation.
+        accd.disjoint_dma = xmlacc.get('disjoint_dma', '0') in ('1', 'true', 'yes')
+        accd.disjoint_read_depth = int(xmlacc.get('disjoint_read_depth', '1'))
+        if accd.disjoint_read_depth not in (1, 2):
+            raise ValueError("disjoint_read_depth must be 1 or 2 for " + acc)
+        accd.disjoint_write_depth = int(xmlacc.get('disjoint_write_depth', '1'))
+        if accd.disjoint_write_depth not in (1, 2):
+            raise ValueError("disjoint_write_depth must be 1 or 2 for " + acc)
+        accd.split_dma_issue = xmlacc.get('split_dma_issue', '0') in ('1', 'true', 'yes')
 
         if "hls_tool" in xmlacc.attrib:
             accd.hls_tool = xmlacc.get('hls_tool')

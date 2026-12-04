@@ -828,7 +828,6 @@ begin  -- architecture rtl
   aw_burst <= XBURST_INCR;
   ar_lock  <= '0';
   aw_lock  <= '0';
-  b_ready  <= '1';
 
   llc_stats_ready <= '1';
   mon_cache.clk   <= clk;
@@ -868,6 +867,8 @@ begin  -- architecture rtl
     -------------------------------------------------------------------------------
     -- FSM: Bridge from LLC cache to AXI bus
     -------------------------------------------------------------------------------
+    b_ready <= '1';
+
     fsm_axim : process (axim_reg,
                         ar_ready, r_id, r_data, r_resp, r_last, r_valid,
                         aw_ready, w_ready,
