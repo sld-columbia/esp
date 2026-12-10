@@ -22,66 +22,74 @@ end;
 
 architecture behav of testbench is
 
-  constant SIMULATION      : boolean := true;
-
-  constant promfile : string := "prom.srec";  -- rom contents
-  constant ramfile  : string := "ram.srec";   -- ram contents
+  constant SIMULATION : boolean := true;
 
   component top is
     generic (
       SIMULATION : boolean);
     port (
-      reset       : in  std_ulogic;
-      chip_refclk : in  std_ulogic;
-      uart_rxd    : in  std_ulogic;
-      uart_txd    : out std_ulogic;
-      uart_ctsn   : in  std_ulogic;
-      uart_rtsn   : out std_ulogic;
-      led         : out std_logic_vector(6 downto 0);
-      so_hready   : in  std_ulogic;
-      so_hresp    : in  std_logic_vector(1 downto 0);
-      so_hrdata   : in  std_logic_vector(AHBDW - 1 downto 0);
-      si_htrans   : out std_logic_vector(1 downto 0);
-      si_haddr    : out std_logic_vector(31 downto 0);
-      si_hwrite   : out std_ulogic;
-      si_hsize    : out std_logic_vector(2 downto 0);
-      si_hburst   : out std_logic_vector(2 downto 0);
-      si_hprot    : out std_logic_vector(3 downto 0);
-      si_hwdata   : out std_logic_vector(AHBDW - 1 downto 0);
-      si_hsel     : out std_ulogic;
-      si_hready   : out std_ulogic;
-      mi_hready   : out std_ulogic;
-      mi_hresp    : out std_logic_vector(1 downto 0);
-      mi_hrdata   : out std_logic_vector(31 downto 0);
-      mo_hlock    : in  std_ulogic;
-      mo_htrans   : in  std_logic_vector(1 downto 0);
-      mo_haddr    : in  std_logic_vector(31 downto 0);
-      mo_hwrite   : in  std_ulogic;
-      mo_hsize    : in  std_logic_vector(2 downto 0);
-      mo_hburst   : in  std_logic_vector(2 downto 0);
-      mo_hprot    : in  std_logic_vector(3 downto 0);
-      mo_hwdata   : in  std_logic_vector(31 downto 0));
+      reset         : in  std_ulogic;
+      chip_refclk   : in  std_ulogic;
+      uart_rxd      : in  std_ulogic;
+      uart_txd      : out std_ulogic;
+      uart_ctsn     : in  std_ulogic;
+      uart_rtsn     : out std_ulogic;
+      led           : out std_logic_vector(6 downto 0);
+      m_axi_awid    : out std_logic_vector(3 downto 0);
+      m_axi_awaddr  : out std_logic_vector(31 downto 0);
+      m_axi_awlen   : out std_logic_vector(7 downto 0);
+      m_axi_awsize  : out std_logic_vector(2 downto 0);
+      m_axi_awburst : out std_logic_vector(1 downto 0);
+      m_axi_awlock  : out std_ulogic;
+      m_axi_awcache : out std_logic_vector(3 downto 0);
+      m_axi_awprot  : out std_logic_vector(2 downto 0);
+      m_axi_awqos   : out std_logic_vector(3 downto 0);
+      m_axi_awvalid : out std_ulogic;
+      m_axi_awready : in  std_ulogic;
+      m_axi_wdata   : out std_logic_vector(AXIDW - 1 downto 0);
+      m_axi_wstrb   : out std_logic_vector(AXIDW/8 - 1 downto 0);
+      m_axi_wlast   : out std_ulogic;
+      m_axi_wvalid  : out std_ulogic;
+      m_axi_wready  : in  std_ulogic;
+      m_axi_bid     : in  std_logic_vector(3 downto 0);
+      m_axi_bresp   : in  std_logic_vector(1 downto 0);
+      m_axi_bvalid  : in  std_ulogic;
+      m_axi_bready  : out std_ulogic;
+      m_axi_arid    : out std_logic_vector(3 downto 0);
+      m_axi_araddr  : out std_logic_vector(31 downto 0);
+      m_axi_arlen   : out std_logic_vector(7 downto 0);
+      m_axi_arsize  : out std_logic_vector(2 downto 0);
+      m_axi_arburst : out std_logic_vector(1 downto 0);
+      m_axi_arlock  : out std_ulogic;
+      m_axi_arcache : out std_logic_vector(3 downto 0);
+      m_axi_arprot  : out std_logic_vector(2 downto 0);
+      m_axi_arqos   : out std_logic_vector(3 downto 0);
+      m_axi_arvalid : out std_ulogic;
+      m_axi_arready : in  std_ulogic;
+      m_axi_rid     : in  std_logic_vector(3 downto 0);
+      m_axi_rdata   : in  std_logic_vector(AXIDW - 1 downto 0);
+      m_axi_rresp   : in  std_logic_vector(1 downto 0);
+      m_axi_rlast   : in  std_ulogic;
+      m_axi_rvalid  : in  std_ulogic;
+      m_axi_rready  : out std_ulogic;
+      mi_hready     : out std_ulogic;
+      mi_hresp      : out std_logic_vector(1 downto 0);
+      mi_hrdata     : out std_logic_vector(31 downto 0);
+      mo_hlock      : in  std_ulogic;
+      mo_htrans     : in  std_logic_vector(1 downto 0);
+      mo_haddr      : in  std_logic_vector(31 downto 0);
+      mo_hwrite     : in  std_ulogic;
+      mo_hsize      : in  std_logic_vector(2 downto 0);
+      mo_hburst     : in  std_logic_vector(2 downto 0);
+      mo_hprot      : in  std_logic_vector(3 downto 0);
+      mo_hwdata     : in  std_logic_vector(31 downto 0));
   end component top;
 
-  -- ESP top
-  signal so_hready   : std_ulogic;
-  signal so_hresp    : std_logic_vector(1 downto 0);
-  signal so_hrdata   : std_logic_vector(AHBDW - 1 downto 0);
-  signal si_htrans   : std_logic_vector(1 downto 0);
-  signal si_haddr    : std_logic_vector(31 downto 0);
-  signal si_hwrite   : std_ulogic;
-  signal si_hsize    : std_logic_vector(2 downto 0);
-  signal si_hburst   : std_logic_vector(2 downto 0);
-  signal si_hprot    : std_logic_vector(3 downto 0);
-  signal si_hwdata   : std_logic_vector(AHBDW - 1 downto 0);
-  signal mi_hready   : std_ulogic;
-  signal mi_hresp    : std_logic_vector(1 downto 0);
-  signal si_hsel     : std_ulogic;
-  signal si_hready   : std_ulogic;
-
-  -- PS-side memory model
-  signal ddr_ahbsi : ahb_slv_in_type;
-  signal ddr_ahbso : ahb_slv_out_type;
+  -- PS-side DDR model (AXI slave). top.vhd moves ESP DRAM (0x8000_0000) to
+  -- PS address 0x4000_0000; the model only decodes the low address bits, so
+  -- ram.vhx is still seen at the start of ESP DRAM.
+  signal ddr_axi_si : axi_mosi_type;
+  signal ddr_axi_so : axi_somi_type;
 
   -- Reset and clock
   signal reset           : std_ulogic := '1';
@@ -96,7 +104,7 @@ architecture behav of testbench is
   signal uart_rtsn : std_ulogic;
 
   -- GPIO
-  signal led    : std_logic_vector(6 downto 0);
+  signal led : std_logic_vector(6 downto 0);
 
 begin
 
@@ -112,88 +120,92 @@ begin
   -- DDR model
   rstn <= not reset;
 
-  ddr_ahbsi.hready <= si_hready;
-  hsel_gen : process (si_hsel) is
-  begin  -- process hsel_gen
-    ddr_ahbsi.hsel                <= (others => '0');
-    ddr_ahbsi.hsel(0)             <= si_hsel;
-    ddr_ahbsi.hmaster             <= (others => '0');
-    ddr_ahbsi.hmaster(CFG_DEFMST) <= '1';
-  end process hsel_gen;
-  ddr_ahbsi.htrans    <= si_htrans;
-  ddr_ahbsi.haddr     <= si_haddr;
-  ddr_ahbsi.hwrite    <= si_hwrite;
-  ddr_ahbsi.hsize     <= si_hsize;
-  ddr_ahbsi.hburst    <= si_hburst;
-  ddr_ahbsi.hprot     <= si_hprot;
-  ddr_ahbsi.hwdata    <= si_hwdata;
-  ddr_ahbsi.hmastlock <= '0';
-  ddr_ahbsi.hirq      <= (others => '0');
-  ddr_ahbsi.testen    <= '0';
-  ddr_ahbsi.testrst   <= '0';
-  ddr_ahbsi.scanen    <= '0';
-  ddr_ahbsi.testoen   <= '0';
-  ddr_ahbsi.testin    <= (others => '0');
+  -- Fields not driven by top
+  ddr_axi_si.aw.id(XID_WIDTH - 1 downto 4)             <= (others => '0');
+  ddr_axi_si.aw.addr(GLOB_PHYS_ADDR_BITS - 1 downto 32) <= (others => '0');
+  ddr_axi_si.aw.atop                                   <= (others => '0');
+  ddr_axi_si.aw.region                                 <= (others => '0');
+  ddr_axi_si.aw.user                                   <= (others => '0');
+  ddr_axi_si.w.user                                    <= (others => '0');
+  ddr_axi_si.ar.id(XID_WIDTH - 1 downto 4)             <= (others => '0');
+  ddr_axi_si.ar.addr(GLOB_PHYS_ADDR_BITS - 1 downto 32) <= (others => '0');
+  ddr_axi_si.ar.region                                 <= (others => '0');
+  ddr_axi_si.ar.user                                   <= (others => '0');
 
-  so_hready <= ddr_ahbso.hready;
-  so_hresp <= ddr_ahbso.hresp;
-  so_hrdata <= ddr_ahbso.hrdata;
-
-  ddr_model : ahbram_sim
+  ddr_model : axi_ram_sim
     generic map (
-      hindex => 0,
-      tech   => 0,
-      kbytes => 2048,
-      pipe   => 0,
-      maccsz => AHBDW,
-      fname  => "ram.srec"
+      kbytes     => 2048,
+      DATA_WIDTH => AXIDW,
+      ADDR_WIDTH => GLOB_PHYS_ADDR_BITS,
+      STRB_WIDTH => AXIDW/8
       )
     port map(
-      rst   => rstn,
-      clk   => chip_refclk,
-      haddr => 16#400#, -- ZCU102 has fixed address mapping!
-      hmask => ddr_hmask(0),
-      ahbsi => ddr_ahbsi,
-      ahbso => ddr_ahbso
+      rst        => rstn,
+      clk        => chip_refclk,
+      ddr_axi_si => ddr_axi_si,
+      ddr_axi_so => ddr_axi_so
       );
-
 
   -- ESP top
   cpu : top
     generic map (
       SIMULATION => SIMULATION)
     port map (
-      reset       => reset,
-      chip_refclk => chip_refclk,
-      uart_rxd    => uart_rxd,
-      uart_txd    => uart_txd,
-      uart_ctsn   => uart_ctsn,
-      uart_rtsn   => uart_rtsn,
-      led         => led,
-      so_hready   => so_hready,
-      so_hresp    => so_hresp,
-      so_hrdata   => so_hrdata,
-      si_htrans   => si_htrans,
-      si_haddr    => si_haddr,
-      si_hwrite   => si_hwrite,
-      si_hsize    => si_hsize,
-      si_hburst   => si_hburst,
-      si_hprot    => si_hprot,
-      si_hwdata   => si_hwdata,
-      si_hsel     => si_hsel,
-      si_hready   => si_hready,
-      mi_hready   => open,
-      mi_hresp    => open,
-      mi_hrdata   => open,
-      mo_hlock    => '0',
-      mo_htrans   => (others => '0'),
-      mo_haddr    => (others => '0'),
-      mo_hwrite   => '0',
-      mo_hsize    => (others => '0'),
-      mo_hburst   => (others => '0'),
-      mo_hprot    => (others => '0'),
-      mo_hwdata   => (others => '0')
+      reset         => reset,
+      chip_refclk   => chip_refclk,
+      uart_rxd      => uart_rxd,
+      uart_txd      => uart_txd,
+      uart_ctsn     => uart_ctsn,
+      uart_rtsn     => uart_rtsn,
+      led           => led,
+      m_axi_awid    => ddr_axi_si.aw.id(3 downto 0),
+      m_axi_awaddr  => ddr_axi_si.aw.addr(31 downto 0),
+      m_axi_awlen   => ddr_axi_si.aw.len,
+      m_axi_awsize  => ddr_axi_si.aw.size,
+      m_axi_awburst => ddr_axi_si.aw.burst,
+      m_axi_awlock  => ddr_axi_si.aw.lock,
+      m_axi_awcache => ddr_axi_si.aw.cache,
+      m_axi_awprot  => ddr_axi_si.aw.prot,
+      m_axi_awqos   => ddr_axi_si.aw.qos,
+      m_axi_awvalid => ddr_axi_si.aw.valid,
+      m_axi_awready => ddr_axi_so.aw.ready,
+      m_axi_wdata   => ddr_axi_si.w.data,
+      m_axi_wstrb   => ddr_axi_si.w.strb,
+      m_axi_wlast   => ddr_axi_si.w.last,
+      m_axi_wvalid  => ddr_axi_si.w.valid,
+      m_axi_wready  => ddr_axi_so.w.ready,
+      m_axi_bid     => ddr_axi_so.b.id(3 downto 0),
+      m_axi_bresp   => ddr_axi_so.b.resp,
+      m_axi_bvalid  => ddr_axi_so.b.valid,
+      m_axi_bready  => ddr_axi_si.b.ready,
+      m_axi_arid    => ddr_axi_si.ar.id(3 downto 0),
+      m_axi_araddr  => ddr_axi_si.ar.addr(31 downto 0),
+      m_axi_arlen   => ddr_axi_si.ar.len,
+      m_axi_arsize  => ddr_axi_si.ar.size,
+      m_axi_arburst => ddr_axi_si.ar.burst,
+      m_axi_arlock  => ddr_axi_si.ar.lock,
+      m_axi_arcache => ddr_axi_si.ar.cache,
+      m_axi_arprot  => ddr_axi_si.ar.prot,
+      m_axi_arqos   => ddr_axi_si.ar.qos,
+      m_axi_arvalid => ddr_axi_si.ar.valid,
+      m_axi_arready => ddr_axi_so.ar.ready,
+      m_axi_rid     => ddr_axi_so.r.id(3 downto 0),
+      m_axi_rdata   => ddr_axi_so.r.data,
+      m_axi_rresp   => ddr_axi_so.r.resp,
+      m_axi_rlast   => ddr_axi_so.r.last,
+      m_axi_rvalid  => ddr_axi_so.r.valid,
+      m_axi_rready  => ddr_axi_si.r.ready,
+      mi_hready     => open,
+      mi_hresp      => open,
+      mi_hrdata     => open,
+      mo_hlock      => '0',
+      mo_htrans     => (others => '0'),
+      mo_haddr      => (others => '0'),
+      mo_hwrite     => '0',
+      mo_hsize      => (others => '0'),
+      mo_hburst     => (others => '0'),
+      mo_hprot      => (others => '0'),
+      mo_hwdata     => (others => '0')
       );
-
 
 end;

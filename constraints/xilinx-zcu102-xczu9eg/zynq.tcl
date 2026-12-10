@@ -1,8 +1,11 @@
 # Copyright (c) 2011-2026 Columbia University, System Level Design Group
 # SPDX-License-Identifier: Apache-2.0
-# Configure ZYNQ MP SoC block with AXI-to-AHB-L adapter
+# Configure ZYNQ MP SoC block: AXI-to-AHB-L adapter (host -> ESP) and
+# AXI SmartConnect (ESP memory tile -> PS-side DDR4)
 
 set AHBDW [lindex $argv 0]
+# PS DDR4 SODIMM type (make variable ZYNQ_DDR): "preset" or "1rx16"
+set ZYNQ_DDR [expr {$argc > 1 ? [lindex $argv 1] : "preset"}]
 
 # Create block design
 create_bd_design "zynqmpsoc"
@@ -20,6 +23,26 @@ set_property -dict [list \
 			CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ {75} \
 		       ] [get_bd_cells zynq_ultra_ps_e_0]
 
+# PS DDR4 SODIMM. The board preset matches the 4 GB 1Rx8 module shipped with
+# the ZCU102 (x8, 4 Gbit chips, 2 bank-group bits).
+# ZYNQ_DDR=1rx16: 4 GB 1Rx16 module (x16, 8 Gbit chips, 1 bank-group bit,
+# 16 row bits). With the preset on such a module, address bit 14 is ignored
+# and memory wraps every 16 KB. Speed/timings are kept from the preset (2133P).
+switch -- $ZYNQ_DDR {
+    preset { }
+    1rx16 {
+	set_property -dict [list \
+				CONFIG.PSU__DDRC__DRAM_WIDTH {16 Bits} \
+				CONFIG.PSU__DDRC__DEVICE_CAPACITY {8192 MBits} \
+				CONFIG.PSU__DDRC__BG_ADDR_COUNT {1} \
+				CONFIG.PSU__DDRC__ROW_ADDR_COUNT {16} \
+			       ] [get_bd_cells zynq_ultra_ps_e_0]
+    }
+    default {
+	error "zynq.tcl: unknown ZYNQ_DDR '$ZYNQ_DDR' (expected preset or 1rx16)"
+    }
+}
+
 # AXI-to-AHB-L
 create_bd_cell -type ip -vlnv xilinx.com:ip:axi_ahblite_bridge:3.0 axi_ahblite_bridge_0
 connect_bd_intf_net [get_bd_intf_pins axi_ahblite_bridge_0/AXI4] [get_bd_intf_pins zynq_ultra_ps_e_0/M_AXI_HPM0_FPD]
@@ -28,18 +51,41 @@ set_property -dict [list \
 		       ] [get_bd_cells axi_ahblite_bridge_0]
 make_bd_intf_pins_external  [get_bd_intf_pins axi_ahblite_bridge_0/M_AHB]
 
-# AHB-L-to-AXI
-create_bd_cell -type ip -vlnv xilinx.com:ip:ahblite_axi_bridge:3.0 ahblite_axi_bridge_0
+# ESP memory tile (AXI master) -> SmartConnect -> PS-side DDR4 (S_AXI_HPC0_FPD)
+create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:aximm_rtl:1.0 S_AXI_ESP
 set_property -dict [list \
-			CONFIG.C_S_AHB_DATA_WIDTH $AHBDW \
-			CONFIG.C_M_AXI_DATA_WIDTH $AHBDW \
-		       ] [get_bd_cells ahblite_axi_bridge_0]
-connect_bd_intf_net [get_bd_intf_pins ahblite_axi_bridge_0/M_AXI] [get_bd_intf_pins zynq_ultra_ps_e_0/S_AXI_HPC0_FPD]
-make_bd_intf_pins_external  [get_bd_intf_pins ahblite_axi_bridge_0/AHB_INTERFACE]
+			CONFIG.PROTOCOL {AXI4} \
+			CONFIG.ADDR_WIDTH {32} \
+			CONFIG.DATA_WIDTH $AHBDW \
+			CONFIG.ID_WIDTH {4} \
+			CONFIG.HAS_REGION {0} \
+			CONFIG.HAS_QOS {1} \
+			CONFIG.HAS_LOCK {1} \
+			CONFIG.HAS_CACHE {1} \
+			CONFIG.HAS_PROT {1} \
+			CONFIG.ARUSER_WIDTH {0} \
+			CONFIG.AWUSER_WIDTH {0} \
+			CONFIG.WUSER_WIDTH {0} \
+			CONFIG.RUSER_WIDTH {0} \
+			CONFIG.BUSER_WIDTH {0} \
+			CONFIG.FREQ_HZ {75000000} \
+		       ] [get_bd_intf_ports S_AXI_ESP]
+create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 smartconnect_esp
+set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {1}] [get_bd_cells smartconnect_esp]
+connect_bd_intf_net [get_bd_intf_ports S_AXI_ESP] [get_bd_intf_pins smartconnect_esp/S00_AXI]
+connect_bd_intf_net [get_bd_intf_pins smartconnect_esp/M00_AXI] [get_bd_intf_pins zynq_ultra_ps_e_0/S_AXI_HPC0_FPD]
 
 # Connect clock and reset
 apply_bd_automation -rule xilinx.com:bd_rule:clkrst -config { Clk {/zynq_ultra_ps_e_0/pl_clk0 (75 MHz)} Freq {75} Ref_Clk0 {} Ref_Clk1 {} Ref_Clk2 {}}  [get_bd_pins zynq_ultra_ps_e_0/maxihpm0_fpd_aclk]
-apply_bd_automation -rule xilinx.com:bd_rule:clkrst -config { Clk {/zynq_ultra_ps_e_0/pl_clk0 (75 MHz)} Freq {75} Ref_Clk0 {} Ref_Clk1 {} Ref_Clk2 {}}  [get_bd_pins ahblite_axi_bridge_0/s_ahb_hclk]
+# Clock the ESP->DDR path with pl_clk0 (skip pins the automation already connected)
+foreach pin {smartconnect_esp/aclk zynq_ultra_ps_e_0/saxihpc0_fpd_aclk} {
+    if {[llength [get_bd_nets -quiet -of_objects [get_bd_pins $pin]]] == 0} {
+	connect_bd_net [get_bd_pins zynq_ultra_ps_e_0/pl_clk0] [get_bd_pins $pin]
+    }
+}
+if {[llength [get_bd_nets -quiet -of_objects [get_bd_pins smartconnect_esp/aresetn]]] == 0} {
+    connect_bd_net [get_bd_pins rst_ps8_0_75M/peripheral_aresetn] [get_bd_pins smartconnect_esp/aresetn]
+}
 make_bd_pins_external  [get_bd_pins rst_ps8_0_75M/peripheral_reset]
 create_bd_port -dir O -type clk pl_clk0
 connect_bd_net [get_bd_pins /zynq_ultra_ps_e_0/pl_clk0] [get_bd_ports pl_clk0]
@@ -49,24 +95,17 @@ assign_bd_address [get_bd_addr_segs {M_AHB_0/Reg }]
 set_property offset 0x0400000000 [get_bd_addr_segs {zynq_ultra_ps_e_0/Data/SEG_M_AHB_0_Reg}]
 set_property range 4G [get_bd_addr_segs {zynq_ultra_ps_e_0/Data/SEG_M_AHB_0_Reg}]
 
-# Map address space ESP Master, PS-side DDR4 Slave (1GB)
-exclude_bd_addr_seg [get_bd_addr_segs zynq_ultra_ps_e_0/SAXIGP0/HPC0_DDR_HIGH] -target_address_space [get_bd_addr_spaces AHB_INTERFACE_0]
-exclude_bd_addr_seg [get_bd_addr_segs zynq_ultra_ps_e_0/SAXIGP0/HPC0_LPS_OCM] -target_address_space [get_bd_addr_spaces AHB_INTERFACE_0]
-exclude_bd_addr_seg [get_bd_addr_segs zynq_ultra_ps_e_0/SAXIGP0/HPC0_PCIE_LOW] -target_address_space [get_bd_addr_spaces AHB_INTERFACE_0]
-exclude_bd_addr_seg [get_bd_addr_segs zynq_ultra_ps_e_0/SAXIGP0/HPC0_QSPI] -target_address_space [get_bd_addr_spaces AHB_INTERFACE_0]
-assign_bd_address [get_bd_addr_segs {zynq_ultra_ps_e_0/SAXIGP0/HPC0_DDR_LOW }]
-set_property offset 0x00000000 [get_bd_addr_segs {AHB_INTERFACE_0/SEG_zynq_ultra_ps_e_0_HPC0_DDR_LOW}]
-set_property range 2G [get_bd_addr_segs {AHB_INTERFACE_0/SEG_zynq_ultra_ps_e_0_HPC0_DDR_LOW}]
+# Map address space ESP Master, PS-side DDR4 Slave (DDR_LOW, 2GB at 0x0).
+# top.vhd moves ESP DRAM (0x8000_0000) to PS DDR 0x4000_0000.
+assign_bd_address -target_address_space [get_bd_addr_spaces S_AXI_ESP] -offset 0x00000000 -range 2G [get_bd_addr_segs zynq_ultra_ps_e_0/SAXIGP0/HPC0_DDR_LOW]
 
 # Add ILA
 create_bd_cell -type ip -vlnv xilinx.com:ip:system_ila:1.1 system_ila_0
 set_property -dict [list \
-			CONFIG.C_NUM_MONITOR_SLOTS {2} \
+			CONFIG.C_NUM_MONITOR_SLOTS {1} \
 			CONFIG.C_SLOT_0_INTF_TYPE {xilinx.com:interface:ahblite_rtl:2.0} \
-			CONFIG.C_SLOT_1_INTF_TYPE {xilinx.com:interface:ahblite_rtl:2.0} \
 		       ] [get_bd_cells system_ila_0]
 connect_bd_net [get_bd_pins system_ila_0/clk] [get_bd_pins zynq_ultra_ps_e_0/pl_clk0]
-connect_bd_intf_net [get_bd_intf_pins system_ila_0/SLOT_1_AHBLITE] [get_bd_intf_pins ahblite_axi_bridge_0/AHB_INTERFACE]
 connect_bd_intf_net [get_bd_intf_pins system_ila_0/SLOT_0_AHBLITE] [get_bd_intf_pins axi_ahblite_bridge_0/M_AHB]
 
 # Dummy GPIO device connected to dip switches (workaroud for bug in generating device tree)
