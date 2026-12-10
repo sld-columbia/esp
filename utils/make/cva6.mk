@@ -91,6 +91,7 @@ RISCV_CFLAGS += -mcmodel=medany
 RISCV_CFLAGS += -static
 RISCV_CFLAGS += -std=gnu99
 RISCV_CFLAGS += -O2
+RISCV_CFLAGS += -fno-tree-loop-distribute-patterns   # GCC>=10: stop memset/memcpy loops becoming self-calls
 RISCV_CFLAGS += -ffast-math
 RISCV_CFLAGS += -fno-common
 RISCV_CFLAGS += -fno-builtin-printf
