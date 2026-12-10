@@ -310,7 +310,7 @@ architecture rtl of tile_cpu is
     return std_logic_vector is
   begin
     if CFG_NSLMDDR_TILE = 0 then
-      return X"0000_0000_0000_0000";
+      return X"0000_0000_4000_0000";  -- keep a non-empty rule: common_cells addr_decode requires start < end
     else
       return X"0000_0000" & SLMDDR_LENGTH;
     end if;

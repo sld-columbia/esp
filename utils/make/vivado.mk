@@ -5,6 +5,11 @@
 # Example: make vivado-syn VIVADO_VFLAGS=LLC_LINE_USE_URAM
 VIVADO_VFLAGS ?=
 
+# Zynq PS DDR SODIMM type, passed to constraints/<board>/zynq.tcl.
+# "preset" uses the board preset; ZCU102 also supports "1rx16".
+# Changing it requires a new Vivado project (make vivado-distclean).
+ZYNQ_DDR ?= preset
+
 VIVADO_VERILOG_DEFINES := XILINX_FPGA=1 FPGA_CACHE_MEM=1 WT_DCACHE=1 VIVADO=1
 ifeq ("$(CPU_ARCH)","ibex")
 VIVADO_VERILOG_DEFINES += PRIM_DEFAULT_IMPL=prim_pkg::ImplXilinx
@@ -365,9 +370,8 @@ endif
 		echo $(SPACES)"INFO including ZYNQ PS IP"; \
 		mkdir -p vivado/zynq; \
 		cp $(ESP_ROOT)/constraints/$(BOARD)/zynq.tcl ./vivado/zynq; \
-		echo "set argv [list $(ARCH_BITS)]" >> $@; \
-		echo "set argv [list $(ARCH_BITS)]" >> $@; \
-		echo "set argc 1" >> $@; \
+		echo "set argv [list $(ARCH_BITS) $(ZYNQ_DDR)]" >> $@; \
+		echo "set argc 2" >> $@; \
 		echo "source ./zynq/zynq.tcl" >> $@; \
 		echo "unset argv" >> $@; \
 		echo "set argc 0" >> $@; \

@@ -37,6 +37,13 @@ external communication with an ESP SoC.
   words for debugging. Build them on the board; see
   `socs/terasic-de10-pro-sx/README.md`.
 
+* **Zynq utilities** (`zynq`) contain an XSDB script that runs an ESP
+  bare-metal program on a Zynq UltraScale+ board (e.g. ZCU102) over
+  JTAG, without Linux, FSBL or Ethernet: it programs the bitstream,
+  initializes the PS (clocks and DDR), loads the bootrom and the program
+  through the ARM-to-ESP bridge and releases the CPU. It is invoked by
+  `make zynq-fpga-run`.
+
 * **ESPMon** is a tool for monitoring the hardware performance
   counters of an ESP SoC from a host machine. _ESPMon_ communicates
   with the monitor unit on the ESP SoC via Ethernet. It can be used
