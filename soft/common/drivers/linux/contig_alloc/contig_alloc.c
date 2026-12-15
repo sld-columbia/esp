@@ -41,6 +41,7 @@ struct contig_chunk {
 };
 
 struct contig_file {
+    struct mutex lock;
     struct list_head desc_list;
 };
 
@@ -459,6 +460,7 @@ static int contig_open(struct inode *inode, struct file *file)
 
     priv = kmalloc(sizeof(*priv), GFP_KERNEL);
     if (priv == NULL) return -ENOMEM;
+    mutex_init(&priv->lock);
     INIT_LIST_HEAD(&priv->desc_list);
     file->private_data = priv;
     return 0;
@@ -469,11 +471,13 @@ static int contig_release(struct inode *inode, struct file *file)
     struct contig_file *priv = file->private_data;
     struct contig_desc *desc, *nxt;
 
+    mutex_lock(&priv->lock);
     list_for_each_entry_safe(desc, nxt, &priv->desc_list, file_node)
     {
         list_del(&desc->file_node);
         contig_free(desc);
     }
+    mutex_unlock(&priv->lock);
     kfree(priv);
     return 0;
 }
@@ -530,7 +534,9 @@ static long contig_alloc_ioctl(struct file *file, void __user *arg)
         contig_free(desc);
         return -EFAULT;
     }
+    mutex_lock(&priv->lock);
     list_add(&desc->file_node, &priv->desc_list);
+    mutex_unlock(&priv->lock);
     return 0;
 }
 
@@ -545,6 +551,7 @@ static long contig_free_ioctl(struct file *file, contig_khandle_t __user *arg)
     del = (struct contig_desc *)del_addr;
 
     /* is it a valid descriptor for this file? */
+    mutex_lock(&priv->lock);
     list_for_each_entry_safe(desc, next, &priv->desc_list, file_node)
     {
         if (desc == del) {
@@ -553,6 +560,7 @@ static long contig_free_ioctl(struct file *file, contig_khandle_t __user *arg)
             break;
         }
     }
+    mutex_unlock(&priv->lock);
     if (!found) return -EFAULT;
     contig_free(del);
     return 0;
@@ -587,7 +595,7 @@ static int contig_mmap(struct file *file, struct vm_area_struct *vma)
     long unsigned paddr      = PFN_PHYS(vma->vm_pgoff);
     bool found               = false;
 
-    mutex_lock(&contig_lock);
+    mutex_lock(&priv->lock);
     list_for_each_entry(itr, &priv->desc_list, file_node)
     {
         if (itr->arr[0] == paddr) {
@@ -596,7 +604,7 @@ static int contig_mmap(struct file *file, struct vm_area_struct *vma)
             break;
         }
     }
-    mutex_unlock(&contig_lock);
+    mutex_unlock(&priv->lock);
 
     if (!found) {
         pr_info("contig_alloc: descriptor for addres %08lX not found", paddr);
