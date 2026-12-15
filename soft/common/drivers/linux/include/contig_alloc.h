@@ -107,6 +107,8 @@ struct contig_desc {
     dma_addr_t arr_dma_addr;
     unsigned int n;
     int most_allocated;
+    unsigned long khandle;
+    struct mm_struct *owner_mm;
     struct list_head desc_node;
     struct list_head file_node;
     struct list_head alloc_list;

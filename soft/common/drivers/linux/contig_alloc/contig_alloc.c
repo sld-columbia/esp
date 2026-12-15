@@ -25,6 +25,8 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/list.h>
+#include <linux/random.h>
+#include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/stat.h>
 #include <linux/err.h>
@@ -87,6 +89,9 @@ static struct contig_desc *contig_alloc_descriptor(unsigned int n_chunks)
     desc = kmalloc(sizeof(*desc), GFP_KERNEL);
     if (unlikely(desc == NULL)) return ERR_PTR(-ENOMEM);
 
+    desc->khandle  = 0;
+    desc->owner_mm = NULL;
+
     desc->arr = kmalloc_array(n_chunks, sizeof(*desc->arr), GFP_KERNEL);
     if (unlikely(desc->arr == NULL)) goto err_arr;
 
@@ -119,6 +124,7 @@ static void contig_free_descriptor(struct contig_desc *desc)
 #ifndef __riscv
     dma_unmap_single(NULL, desc->arr_dma_addr, desc->n * sizeof(*desc->arr), DMA_TO_DEVICE);
 #endif
+    if (desc->owner_mm) mmdrop(desc->owner_mm);
     kfree(desc->arr);
     kfree(desc);
 }
@@ -369,23 +375,59 @@ void contig_free(struct contig_desc *desc)
 }
 EXPORT_SYMBOL_GPL(contig_free);
 
-/*
- * Check that this is a valid desc. Ideally we'd also make sure that the calling
- * process owns the contig buffer. But for now this will do.
- */
+static bool contig_khandle_exists(unsigned long khandle)
+{
+    struct contig_desc *desc;
+
+    list_for_each_entry(desc, &desc_list, desc_node) if (desc->khandle == khandle) return true;
+    return false;
+}
+
+/* Handles are random values that only the allocating process can resolve. */
+static int contig_desc_publish(struct contig_desc *desc, contig_khandle_t *khandle)
+{
+    unsigned long value;
+
+    if (unlikely(!current->mm)) return -EINVAL;
+
+    mmgrab(current->mm);
+    mutex_lock(&contig_lock);
+    do {
+        value = get_random_long();
+    } while (!value || contig_khandle_exists(value));
+    desc->owner_mm = current->mm;
+    desc->khandle  = value;
+    mutex_unlock(&contig_lock);
+
+    *khandle = (contig_khandle_t)value;
+    return 0;
+}
+
+static void contig_desc_unpublish(struct contig_desc *desc)
+{
+    mutex_lock(&contig_lock);
+    desc->khandle = 0;
+    mutex_unlock(&contig_lock);
+}
+
 struct contig_desc *contig_khandle_to_desc(contig_khandle_t khandle)
 {
-    struct contig_desc *handle = (struct contig_desc *)khandle;
-    struct contig_desc *desc;
+    unsigned long value = (unsigned long)khandle;
+    struct contig_desc *desc, *ret = NULL;
+
+    if (!value || unlikely(!current->mm)) return NULL;
 
     mutex_lock(&contig_lock);
     list_for_each_entry(desc, &desc_list, desc_node)
     {
-        if (desc == handle) break;
+        if (desc->khandle == value && desc->owner_mm == current->mm) {
+            ret = desc;
+            break;
+        }
     }
     mutex_unlock(&contig_lock);
 
-    return desc == handle ? desc : NULL;
+    return ret;
 }
 EXPORT_SYMBOL_GPL(contig_khandle_to_desc);
 
@@ -475,6 +517,7 @@ static int contig_release(struct inode *inode, struct file *file)
     list_for_each_entry_safe(desc, nxt, &priv->desc_list, file_node)
     {
         list_del(&desc->file_node);
+        contig_desc_unpublish(desc);
         contig_free(desc);
     }
     mutex_unlock(&priv->lock);
@@ -528,9 +571,13 @@ static long contig_alloc_ioctl(struct file *file, void __user *arg)
         return -EFAULT;
     }
     req.n              = desc->n;
-    req.khandle        = (contig_khandle_t)desc;
     req.most_allocated = desc->most_allocated;
+    if (contig_desc_publish(desc, &req.khandle)) {
+        contig_free(desc);
+        return -EINVAL;
+    }
     if (copy_to_user(arg, &req, sizeof(req))) {
+        contig_desc_unpublish(desc);
         contig_free(desc);
         return -EFAULT;
     }
@@ -543,26 +590,26 @@ static long contig_alloc_ioctl(struct file *file, void __user *arg)
 static long contig_free_ioctl(struct file *file, contig_khandle_t __user *arg)
 {
     struct contig_file *priv = file->private_data;
-    struct contig_desc *del, *desc, *next;
+    struct contig_desc *desc, *next;
     contig_khandle_t del_addr;
     bool found = false;
 
     if (get_user(del_addr, arg)) return -EFAULT;
-    del = (struct contig_desc *)del_addr;
 
     /* is it a valid descriptor for this file? */
     mutex_lock(&priv->lock);
     list_for_each_entry_safe(desc, next, &priv->desc_list, file_node)
     {
-        if (desc == del) {
-            list_del(&del->file_node);
+        if (desc->khandle == (unsigned long)del_addr) {
+            list_del(&desc->file_node);
             found = true;
             break;
         }
     }
     mutex_unlock(&priv->lock);
     if (!found) return -EFAULT;
-    contig_free(del);
+    contig_desc_unpublish(desc);
+    contig_free(desc);
     return 0;
 }
 
