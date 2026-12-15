@@ -394,7 +394,7 @@ static long esp_yx_table_init(struct esp_device *esp, struct esp_access *access)
 
 static int esp_access_ioctl(struct esp_device *esp, void __user *argp)
 {
-    struct contig_desc *contig;
+    struct contig_desc *contig = NULL;
     struct esp_access *access;
     void *arg;
     int rc = 0;
@@ -484,6 +484,7 @@ out:
         mutex_unlock(&esp_status.lock);
     }
     if (lock_held) mutex_unlock(&esp->lock);
+    if (contig) contig_desc_put(contig);
     kfree(arg);
     return rc;
 }

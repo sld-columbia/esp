@@ -22,6 +22,7 @@
 #include <linux/compiler.h>
 #include <linux/device.h>
 #include <linux/kernel.h>
+#include <linux/kref.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/list.h>
@@ -91,6 +92,7 @@ static struct contig_desc *contig_alloc_descriptor(unsigned int n_chunks)
 
     desc->khandle  = 0;
     desc->owner_mm = NULL;
+    kref_init(&desc->refcount);
 
     desc->arr = kmalloc_array(n_chunks, sizeof(*desc->arr), GFP_KERNEL);
     if (unlikely(desc->arr == NULL)) goto err_arr;
@@ -367,12 +369,20 @@ void __contig_free(struct contig_desc *desc)
     contig_free_descriptor(desc);
 }
 
-void contig_free(struct contig_desc *desc)
+static void contig_desc_release(struct kref *ref)
 {
+    struct contig_desc *desc = container_of(ref, struct contig_desc, refcount);
+
     mutex_lock(&contig_lock);
     __contig_free(desc);
     mutex_unlock(&contig_lock);
 }
+
+/* Drops a reference. The buffer is freed once the owner, accesses and mappings are done. */
+void contig_desc_put(struct contig_desc *desc) { kref_put(&desc->refcount, contig_desc_release); }
+EXPORT_SYMBOL_GPL(contig_desc_put);
+
+void contig_free(struct contig_desc *desc) { contig_desc_put(desc); }
 EXPORT_SYMBOL_GPL(contig_free);
 
 static bool contig_khandle_exists(unsigned long khandle)
@@ -421,6 +431,7 @@ struct contig_desc *contig_khandle_to_desc(contig_khandle_t khandle)
     list_for_each_entry(desc, &desc_list, desc_node)
     {
         if (desc->khandle == value && desc->owner_mm == current->mm) {
+            kref_get(&desc->refcount);
             ret = desc;
             break;
         }
@@ -634,6 +645,20 @@ static long contig_ioctl(struct file *file, unsigned int cm, unsigned long arg)
     return contig_do_ioctl(file, cm, (void __user *)arg);
 }
 
+static void contig_vma_open(struct vm_area_struct *vma)
+{
+    struct contig_desc *desc = vma->vm_private_data;
+
+    kref_get(&desc->refcount);
+}
+
+static void contig_vma_close(struct vm_area_struct *vma) { contig_desc_put(vma->vm_private_data); }
+
+static const struct vm_operations_struct contig_vm_ops = {
+    .open  = contig_vma_open,
+    .close = contig_vma_close,
+};
+
 static int contig_mmap(struct file *file, struct vm_area_struct *vma)
 {
     int i, rc;
@@ -648,6 +673,7 @@ static int contig_mmap(struct file *file, struct vm_area_struct *vma)
         if (itr->arr[0] == paddr) {
             found = true;
             desc  = itr;
+            kref_get(&desc->refcount);
             break;
         }
     }
@@ -658,14 +684,21 @@ static int contig_mmap(struct file *file, struct vm_area_struct *vma)
         return -EFAULT;
     }
 
-    vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+    vma->vm_ops          = &contig_vm_ops;
+    vma->vm_private_data = desc;
+    vma->vm_page_prot    = pgprot_noncached(vma->vm_page_prot);
 
     for (i = 0; i < desc->n; i++) {
         /* pr_info("contig_mmap: paddr[%d] = %08lX\n", i, desc->arr[i]); */
         rc = remap_pfn_range(vma, vma->vm_start + i * chunk_size, PHYS_PFN(desc->arr[i]),
                              chunk_size, vma->vm_page_prot);
 
-        if (rc) return rc;
+        if (rc) {
+            vma->vm_ops          = NULL;
+            vma->vm_private_data = NULL;
+            contig_desc_put(desc);
+            return rc;
+        }
     }
 
     return 0;
